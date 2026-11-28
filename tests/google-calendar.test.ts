@@ -8,7 +8,7 @@ import { getDatabase } from "@/lib/server/database";
 import { GET, POST } from "@/app/api/integrations/google/[action]/route";
 import { GET as callback } from "@/app/api/integrations/google/callback/route";
 import { POST as formSettingsAction } from "@/app/api/integrations/google-forms/route";
-import { startGoogle, finishGoogle, readGoogleEvents, googleStatus, disconnectGoogle, getGoogleExportConnection } from "@/lib/server/google-calendar";
+import { startGoogle, finishGoogle, readGoogleEvents, googleStatus, disconnectGoogle, getGoogleExportConnection, openGoogleData, sealGoogleData } from "@/lib/server/google-calendar";
 import { disconnectGoogleForms, finishGoogleForms, googleFormsStatus, previewConversationGoogleForm, startGoogleForms } from "@/lib/server/google-forms";
 
 const mocks = vi.hoisted(() => ({ exchange: vi.fn(), request: vi.fn(), auth: vi.fn() }));
@@ -36,6 +36,14 @@ beforeEach(() => {
   mocks.request.mockResolvedValue({ data:{ items:[{ id:"event-1",summary:"Test event",start:{date:"2026-11-20"},end:{date:"2026-11-21"},description:"Not exposed",attendees:[{email:"not-exposed@example.com"}] }] } });
 });
 afterEach(() => { db.close(); vi.unstubAllEnvs(); vi.resetAllMocks(); });
+
+it("uses full authentication tags and keeps valid saved credential records readable", () => {
+  const testValue = { scope: "synthetic" };
+  const saved = sealGoogleData(testValue);
+  expect(Buffer.from(saved.split(".")[2], "base64url")).toHaveLength(16);
+  expect(openGoogleData(saved)).toEqual(testValue);
+  expect(() => openGoogleData(saved + ".invalid")).toThrow(/구글 연결 정보/);
+});
 const connect = async () => { const url=await startGoogle(actor,session,db); return new URL(url).searchParams.get("state")!; };
 describe("separate read-only Google Forms authorization", () => {
   const editor: Actor = { ...actor, permissions: ["chat", "viewRoom", "editChecklist"] };

@@ -31,18 +31,23 @@ function oauth(diagnostic = false) {
   return new OAuth2Client({ clientId: c.clientId, clientSecret: c.secret, redirectUri: c.redirect,
     transporterOptions: { timeout, retry: false, ...(diagnostic && { retryConfig: { retry: 0, totalTimeout: timeout } }) } });
 }
+const gcmTagLength = 16;
+
 function seal(value: unknown, context = "church-google-readonly-v1") {
   const salt=randomBytes(32), iv=randomBytes(12);
   const key=Buffer.from(hkdfSync("sha256",config().secret,salt,context,32));
-  const cipher=createCipheriv("aes-256-gcm",key,iv);
+  const cipher=createCipheriv("aes-256-gcm",key,iv,{ authTagLength: gcmTagLength });
   const bytes=Buffer.concat([cipher.update(JSON.stringify(value),"utf8"),cipher.final()]);
   return [salt,iv,cipher.getAuthTag(),bytes].map(v=>v.toString("base64url")).join(".");
 }
 function open(value: string, context = "church-google-readonly-v1") {
   try {
-    const [salt,iv,tag,bytes]=value.split(".").map(v=>Buffer.from(v,"base64url"));
+    const parts=value.split(".");
+    if (parts.length !== 4 || parts.some(part => !/^[a-zA-Z0-9_-]+$/.test(part))) throw new Error("Invalid sealed record");
+    const [salt,iv,tag,bytes]=parts.map(v=>Buffer.from(v,"base64url"));
+    if (salt.length !== 32 || iv.length !== 12 || tag.length !== gcmTagLength) throw new Error("Invalid sealed record");
     const key=Buffer.from(hkdfSync("sha256",config().secret,salt,context,32));
-    const decipher=createDecipheriv("aes-256-gcm",key,iv); decipher.setAuthTag(tag);
+    const decipher=createDecipheriv("aes-256-gcm",key,iv,{ authTagLength: gcmTagLength }); decipher.setAuthTag(tag);
     return JSON.parse(Buffer.concat([decipher.update(bytes),decipher.final()]).toString("utf8"));
   } catch { throw new ApiError(409,"구글 연결 정보를 읽지 못했습니다. 연결을 해제하고 다시 연결해 주세요."); }
 }

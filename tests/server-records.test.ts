@@ -28,6 +28,18 @@ function setup() {
   return { db, actor, key, room };
 }
 describe("authoritative shared/private records", () => {
+  it("does not return shared calendar records without the calendar read permission", () => {
+    const { db, actor, room } = setup();
+    const calendarKey = `church-preparation-v1:${room.id}:events`;
+    db.prepare("INSERT INTO records(key,owner_id,room_id,kind,data_json,updated_at) VALUES(?,NULL,?,'events',?,?)")
+      .run(`preparation:${room.id}:events`, room.id, JSON.stringify({ version: 1, items: [] }), "2026-11-29");
+    const limited = { ...actor, permissions: actor.permissions.filter(permission => permission !== "viewCalendar") };
+    expect(readSnapshot(limited, room.id, db).records.some(record => record.key === calendarKey)).toBe(false);
+    const allowed = { ...actor, permissions: [...actor.permissions, "viewCalendar" as const] };
+    expect(readSnapshot(allowed, room.id, db).records.find(record => record.key === calendarKey)?.value).toBe('{"version":1,"items":[]}');
+    expect(() => readSnapshot({ ...actor, permissions: [] }, room.id, db)).toThrow(/권한/);
+  });
+
   it("limits survey counts and AI place facts to authorized scope without sending private notes or aliases", () => {
     const { db, actor, room } = setup();
     const scope = { accountId: actor.id, roomId: room.id, conversationId: `initial-${room.id}` };

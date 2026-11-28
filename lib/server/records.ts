@@ -80,7 +80,7 @@ export function readSnapshot(actor: Actor, roomId?: string, db = getDatabase(), 
   const profile: UserProfile = { ...profileFor(actor), roomIds: list.map((r) => r.id) };
   const keys = [catalog.key, `church-personal-categories-v1:${actor.id}`];
   if (roomId) {
-    keys.push(`church-preparation-v1:${enc(roomId)}:events`);
+    if (actor.permissions.includes("viewCalendar")) keys.push(`church-preparation-v1:${enc(roomId)}:events`);
     if (actor.permissions.includes("chat")) {
       keys.push(conversationHistoryKey(actor.id, roomId));
       if (conversationId) {
