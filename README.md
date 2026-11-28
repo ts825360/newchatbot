@@ -24,7 +24,7 @@ AI 초안은 확정 기록이 아닙니다. 일정·준비 항목 등 변경 제
 | 찾는 내용 | 경로 |
 | --- | --- |
 | rc.25 소스와 검증 범위, 데이터 경계, 후속 이슈 | [개발 인수인계](docs/development-handoff.md) |
-| 비밀값이 없는 로컬·Docker 환경 설정 예시 | [local.env.example](config/local.env.example) |
+| 비밀값이 없는 로컬·Docker 환경 설정 예시 | [.env.example](.env.example) · [Docker 설정 예시](config/local.env.example) |
 | AI 판단 원칙, 현재 연결 범위, 다음 개선 작업 | [AI 개선 로드맵](docs/assistant-improvement-roadmap.md) |
 | 행사 중심 AI 구현과 별도 테스트 서버 | [1차 구현 기록](docs/ai/event-first-phase1.md), [3025 QA 운영 안내](docs/qa-3025.md) |
 | 구현·검토할 때 유지할 프로젝트 규칙 | [AGENTS.md](AGENTS.md) |
@@ -37,6 +37,19 @@ AI 초안은 확정 기록이 아닙니다. 일정·준비 항목 등 변경 제
 ## 실행 방법
 
 **로컬 개발:** Node.js 24 이상과 pnpm이 필요합니다. 처음 실행할 때는 비어 있는 로컬 DB에 관리자 계정을 만듭니다.
+
+저장소 루트의 [`.env.example`](.env.example)을 복사하여 로컬 설정 파일을 만듭니다. 기존 `.env.local`이 있다면 덮어쓰지 말고 필요한 항목만 추가하세요.
+
+```powershell
+if (!(Test-Path .env.local)) { Copy-Item .env.example .env.local }
+```
+
+macOS/Linux에서는 `cp -n .env.example .env.local`을 사용합니다.
+
+- 기본 기능은 API 키 없이 테스트할 수 있습니다.
+- OpenAI 사용 시 `AI_PROVIDER=openai`와 `OPENAI_API_KEY`를 설정하고, 필요하면 지원되는 모델을 지정합니다. 앱에서 외부 AI 이용 동의도 필요합니다.
+- Google 연동은 OAuth 클라이언트와 필요한 API 설정이 별도로 필요합니다. 다른 포트에서는 `APP_BASE_URL`, `CHURCH_ALLOWED_ORIGINS`, OAuth 콜백 주소와 Google 등록값을 모두 맞추세요.
+- 실제 키와 비밀값은 `.env.local`에만 저장하고 공유하거나 커밋하지 마세요. NAS/Docker 운영 설정은 별도 운영 안내를 따릅니다.
 
 ```powershell
 pnpm install --frozen-lockfile
