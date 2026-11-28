@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
 import { OAuth2Client, CodeChallengeMethod, type Credentials } from "google-auth-library";
 import { googleRequiredSettings, type GoogleSetupStatus } from "../google-settings";
-import { requirePermission, type Actor } from "./auth";
+import { requirePermission, sessionCookieBinding, type Actor } from "./auth";
 import { getDatabase, transaction } from "./database";
 import { ApiError } from "./http";
 
@@ -66,9 +66,7 @@ export function clearGoogleExportCredentials(userId: string, db: ReturnType<type
   db.prepare("DELETE FROM google_connections WHERE user_id=?").run(userId);
 }
 export function googleSession(request: Request) {
-  const cookie=(request.headers.get("cookie") ?? "").split(";").map(v=>v.trim()).find(v=>v.startsWith("church_session="));
-  if (!cookie) throw new ApiError(401,"로그인이 필요합니다.");
-  return digest(cookie);
+  return sessionCookieBinding(request);
 }
 export async function startGoogle(actor: Actor, session: string, db=getDatabase()) {
   allowed(actor); const client=oauth(); const pkce=await client.generateCodeVerifierAsync();

@@ -57,14 +57,15 @@ docker compose --env-file .env.local -p nowchatbot -f compose.yaml -f compose.op
 
 1. **호환성 확인:** DSM의 Container Manager 설치 가능 여부와 CPU를 확인한다. SSH에서 `uname -m`이 `x86_64`면 현재 AMD64 이미지를 쓸 수 있다. `aarch64`면 ARM용 이미지를 따로 빌드·검증한다.
 2. **이미지 가져오기:** PC에서 `docker image save -o nowchatbot-release.tar nowchatbot:배포태그`로 내보낸다. DSM **Container Manager → 이미지 → 작업 → 가져오기 → 파일**에서 TAR을 선택한다. 현재 Compose는 `pull_policy: never`라 이미지 태그가 NAS에 미리 있어야 한다.
-3. **프로젝트 생성:** DSM **Container Manager → 프로젝트 → 생성**에서 이름 `nowchatbot`과 전용 폴더를 지정한다. `compose.yaml`을 사용하고 처음에는 자동 시작을 해제한다. OpenAI 연결을 원하면 같은 폴더에 `compose.openai.yaml`과 NAS 전용 `.env.openai`를 두고 파일 읽기 권한을 제한한다. PC의 비밀 파일 전체를 옮길 필요는 없다.
-4. **첫 관리자와 앱:** 새 DB에서만 NAS SSH의 프로젝트 폴더에서 `docker compose -p nowchatbot run --rm --no-deps app node scripts/bootstrap-admin.mjs --create-owner`를 실행한다. 프롬프트에서 `CREATE_OWNER`를 확인하고 비밀번호는 화면에 표시되지 않는 입력란에 넣는다. 이미 같은 NAS 볼륨에 계정이 있다면 건너뛴다. OpenAI 없이 먼저 확인하려면 `docker compose -p nowchatbot up -d app`, 연결해서 실행하려면 아래 명령을 쓴다. DSM에서 올린 YAML 이름이 `docker-compose.yml`이라면 실제 파일명을 아래 `-f`에 사용한다.
+3. **프로젝트와 허용 주소:** NAS 전용 프로젝트 폴더에 `compose.yaml`과 `compose.nas.yaml`을 둔다. 별도 `.env.nas`에 이미지 태그 `CHURCH_IMAGE`와 실제 접속 주소 `CHURCH_ALLOWED_ORIGINS=https://events.example.test`를 지정한다. 예시 도메인을 그대로 쓰지 않는다. `APP_BASE_URL`과 OAuth 콜백도 같은 공개 주소를 사용한다. Compose는 NAS 허용 목록 누락을 거부하고, 새 앱 이미지는 HTTPS 허용 목록이 잘못되면 HTTP 요청과 healthcheck를 거부한다.
+4. **첫 관리자와 앱:** NAS SSH의 프로젝트 폴더에서 새 DB에만 다음 초기화 명령을 사용한다. 프롬프트에서 `CREATE_OWNER`를 확인하고 비밀번호는 화면에 표시되지 않는 입력란에 넣는다. OpenAI를 쓰려면 시작 명령에 별도 환경 파일과 `compose.openai.yaml`을 추가한다. PC의 비밀 파일 전체를 옮길 필요는 없다.
 
    ```sh
-   docker compose --env-file .env.openai -p nowchatbot -f compose.yaml -f compose.openai.yaml up -d --no-deps app
+   docker compose --env-file .env.nas -p nowchatbot -f compose.yaml -f compose.nas.yaml run --rm --no-deps app node scripts/bootstrap-admin.mjs --create-owner
+   docker compose --env-file .env.nas -p nowchatbot -f compose.yaml -f compose.nas.yaml up -d --no-deps --wait app
    ```
 
-5. **HTTPS 접속:** 기본 앱 포트는 NAS의 `127.0.0.1:3020`에만 열려 있다. DSM **제어판 → 로그인 포털 → 고급 → 역방향 프록시**에서 행사비서용 HTTPS 도메인을 별도로 지정하고, 대상을 HTTP `127.0.0.1:3020`으로 연결한다. 유효한 인증서와 교회 접근 정책을 적용하고 기존 교회 홈페이지 규칙은 바꾸지 않는다. 운영 로그인 쿠키는 `Secure`이므로 다른 기기에서 NAS IP의 평문 HTTP 주소로 로그인하는 것을 운영 방식으로 삼지 않는다.
+5. **HTTPS 접속:** 앱 포트는 NAS의 `127.0.0.1:3020`에만 둔다. DSM **제어판 → 로그인 포털 → 고급 → 역방향 프록시**에서 행사비서용 HTTPS 도메인만 허용하고 대상을 HTTP `127.0.0.1:3020`으로 연결한다. 앱으로 보낼 `Host`는 승인된 공개 주소의 호스트와 포트를 유지한다. 프록시가 `X-Forwarded-Host`만 보내고 `Host`를 내부 주소로 바꾸면 앱이 거부한다. 전달 헤더는 앱이 설정으로 다시 만들고, Docker healthcheck는 내부 HTTP 소켓에 연결하되 첫 승인 Host를 쓴다. NAS IP의 평문 HTTP로 로그인하지 않는다. DNS TTL은 이 방어의 일부가 아니다.
 6. **운영 시작:** 관리자 로그인, 초대코드 발급, 다른 사용자의 로그인, 가상 행사 기록 저장·복원, 개인정보 없는 채팅 호출 순서로 확인한다. 기존 PC 데이터를 유지하려면 TAR과 별개로 DB 백업의 이관·복구를 승인받고 격리 환경에서 검증한다.
 
 NAS의 실제 모델, CPU, 네트워크, 인증서 및 운영 DB 이전은 이 문서 작성 시 검증하지 않았다.
@@ -77,12 +78,12 @@ NAS의 실제 모델, CPU, 네트워크, 인증서 및 운영 DB 이전은 이 �
 4. **같은 프로젝트에서 반영:** 기존 볼륨은 그대로 두고 백업 후 앱만 교체한다. 이전 연결의 토큰은 기존 OAuth 비밀값으로 암호화되어 있으므로, 운영 클라이언트를 바꾸거나 PC DB를 옮긴 경우에는 기존 권한이 그대로 동작한다고 가정하지 말고 재연결을 확인한다. 아래는 두 연동을 모두 쓰는 예시다. OpenAI를 쓰지 않으면 `--env-file .env.openai`와 `-f compose.openai.yaml`만 뺀다. 이 경우에도 `CHURCH_IMAGE`는 NAS에 가져온 실제 이미지 태그를 선택해야 한다.
 
    ```sh
-   docker compose --env-file .env.openai --env-file .env.google -p nowchatbot \
-     -f compose.yaml -f compose.openai.yaml -f compose.google.yaml config --quiet
-   docker compose --env-file .env.openai --env-file .env.google -p nowchatbot \
-     -f compose.yaml -f compose.openai.yaml -f compose.google.yaml up -d --no-deps --wait app
-   docker compose --env-file .env.openai --env-file .env.google -p nowchatbot \
-     -f compose.yaml -f compose.openai.yaml -f compose.google.yaml exec -T app node -e \
+   docker compose --env-file .env.nas --env-file .env.openai --env-file .env.google -p nowchatbot \
+     -f compose.yaml -f compose.nas.yaml -f compose.openai.yaml -f compose.google.yaml config --quiet
+   docker compose --env-file .env.nas --env-file .env.openai --env-file .env.google -p nowchatbot \
+     -f compose.yaml -f compose.nas.yaml -f compose.openai.yaml -f compose.google.yaml up -d --no-deps --wait app
+   docker compose --env-file .env.nas --env-file .env.openai --env-file .env.google -p nowchatbot \
+     -f compose.yaml -f compose.nas.yaml -f compose.openai.yaml -f compose.google.yaml exec -T app node -e \
      'for (const key of ["GOOGLE_CLIENT_ID","GOOGLE_CLIENT_SECRET","GOOGLE_OAUTH_REDIRECT_URI","APP_BASE_URL"]) console.log(key, Boolean(process.env[key]))'
    ```
 

@@ -14,7 +14,7 @@ RUN CHURCH_STANDALONE=1 pnpm build
 FROM scratch AS transport-wheels
 COPY requirements-transport.txt /
 
-FROM node:24-bookworm-slim AS runtime-base
+FROM node:24-trixie-slim AS runtime-base
 WORKDIR /app
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
@@ -40,7 +40,8 @@ RUN --mount=type=bind,from=transport-wheels,target=/wheels \
 COPY --from=build /app/.next/standalone ./
 COPY --from=build /app/.next/static ./.next/static
 COPY scripts/transport_solver.py scripts/bootstrap-admin.mjs scripts/backup-server.mjs ./scripts/
-COPY lib/server/database.ts lib/server/password.ts ./lib/server/
+COPY scripts/docker-healthcheck.mjs ./scripts/
+COPY lib/server/database.ts lib/server/password.ts lib/server/request-origin.ts ./lib/server/
 RUN install -d -o node -g node -m 0755 /app/.next/cache
 
 USER node

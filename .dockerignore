@@ -10,7 +10,9 @@
 !scripts/bootstrap-admin.mjs
 !scripts/backup-server.mjs
 !scripts/seed-qa-3025.mjs
+!scripts/docker-healthcheck.mjs
 !instrumentation.ts
+!proxy.ts
 !next-env.d.ts
 !next.config.mjs
 !package.json

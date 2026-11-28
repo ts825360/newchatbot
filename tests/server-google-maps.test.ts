@@ -20,6 +20,7 @@ const photo = { name: photoName, googleMapsUri: "https://www.google.com/maps/pho
   authorAttributions: [{ displayName: "Synthetic Author", uri: "//maps.google.com/maps/contrib/123", photoUri: "//lh3.googleusercontent.com/a/synthetic" }] };
 const attribution = { name: "Google Maps", url: "https://maps.google.com/" };
 const now = "2026-01-01T00:00:00.000Z";
+const appOrigin = new URL("https://app.test");
 let db: ReturnType<typeof createDatabase>;
 let actorId: string;
 let auth: string;
@@ -34,8 +35,8 @@ function session(id: string, permissions = ["viewRoom", "chat"]) {
 }
 
 function send(input: object = search, cookie = auth, headers: Record<string, string> = {}) {
-  return handleGoogleMaps(new Request("https://app.test/api/integrations/google-maps", {
-    method: "POST", headers: { cookie, "content-type": "application/json", ...headers }, body: JSON.stringify({ ...scope, ...input }),
+  return handleGoogleMaps(new Request(new URL("/api/integrations/google-maps", appOrigin), {
+    method: "POST", headers: { host: appOrigin.host, cookie, "content-type": "application/json", ...headers }, body: JSON.stringify({ ...scope, ...input }),
   }), db);
 }
 
@@ -47,6 +48,7 @@ function call(index = 0) {
 beforeEach(() => {
   provider.mockReset().mockRejectedValue(new Error("Unexpected mocked Maps call"));
   vi.stubGlobal("fetch", provider);
+  vi.stubEnv("CHURCH_ALLOWED_ORIGINS", appOrigin.origin);
   vi.stubEnv("GOOGLE_PLACES_API_KEY", "SYNTHETIC_PLACES_KEY");
   vi.stubEnv("GOOGLE_ROUTES_API_KEY", "SYNTHETIC_ROUTES_KEY");
   db = createDatabase(":memory:");

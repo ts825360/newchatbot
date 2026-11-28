@@ -1,3 +1,5 @@
+import { approvedRequestOrigin, isApprovedRequestOrigin } from "./request-origin";
+
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
@@ -11,12 +13,12 @@ export function errorResponse(error: unknown): Response {
 }
 
 export function assertSameOrigin(request: Request): void {
-  if (request.headers.get("sec-fetch-site") === "cross-site") throw new ApiError(403, "다른 사이트에서 보낸 요청입니다.");
-  const origin = request.headers.get("origin");
-  if (!origin) return;
-  try {
-    if (new URL(origin).host !== (request.headers.get("host") ?? new URL(request.url).host)) throw new Error();
-  } catch { throw new ApiError(403, "요청 출처를 확인해 주세요."); }
+  // Next Proxy requires an actual Host. Unit and non-Next internal calls can use Request.url.
+  const result = approvedRequestOrigin(request.headers.get("host") ?? (
+    process.env.NODE_ENV === "production" ? null : new URL(request.url).host
+  ));
+  if (!result.ok) throw new ApiError(result.status, "요청 호스트 또는 서버 설정을 확인해 주세요.");
+  if (!isApprovedRequestOrigin(request.headers, result.site, true)) throw new ApiError(403, "요청 출처를 확인해 주세요.");
 }
 
 export async function readBytes(request: Pick<Request, "body">, maxBytes: number): Promise<Uint8Array> {

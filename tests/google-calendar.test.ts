@@ -8,7 +8,7 @@ import { getDatabase } from "@/lib/server/database";
 import { GET, POST } from "@/app/api/integrations/google/[action]/route";
 import { GET as callback } from "@/app/api/integrations/google/callback/route";
 import { POST as formSettingsAction } from "@/app/api/integrations/google-forms/route";
-import { startGoogle, finishGoogle, readGoogleEvents, googleStatus, disconnectGoogle, getGoogleExportConnection, openGoogleData, sealGoogleData } from "@/lib/server/google-calendar";
+import { startGoogle, finishGoogle, readGoogleEvents, googleStatus, disconnectGoogle, getGoogleExportConnection, googleSession, openGoogleData, sealGoogleData } from "@/lib/server/google-calendar";
 import { disconnectGoogleForms, finishGoogleForms, googleFormsStatus, previewConversationGoogleForm, startGoogleForms } from "@/lib/server/google-forms";
 
 const mocks = vi.hoisted(() => ({ exchange: vi.fn(), request: vi.fn(), auth: vi.fn() }));
@@ -36,6 +36,17 @@ beforeEach(() => {
   mocks.request.mockResolvedValue({ data:{ items:[{ id:"event-1",summary:"Test event",start:{date:"2026-11-20"},end:{date:"2026-11-21"},description:"Not exposed",attendees:[{email:"not-exposed@example.com"}] }] } });
 });
 afterEach(() => { db.close(); vi.unstubAllEnvs(); vi.resetAllMocks(); });
+
+it("uses only the active instance's session when binding OAuth state", () => {
+  const stable = `church_session=${"A".repeat(43)}`;
+  const qa = `church_qa_session=${"B".repeat(43)}`;
+  const request = (cookie: string) => new Request("http://localhost", { headers: { cookie } });
+  vi.stubEnv("CHURCH_QA_EVAL", "0");
+  expect(googleSession(request(`${stable}; ${qa}`))).toBe(createHash("sha256").update(stable).digest("hex"));
+  vi.stubEnv("CHURCH_QA_EVAL", "1");
+  expect(googleSession(request(`${stable}; ${qa}`))).toBe(createHash("sha256").update(qa).digest("hex"));
+  expect(() => googleSession(request(stable))).toThrow();
+});
 
 it("uses full authentication tags and keeps valid saved credential records readable", () => {
   const testValue = { scope: "synthetic" };

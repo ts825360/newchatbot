@@ -51,6 +51,8 @@ pnpm dev --port 3000
 
 **Docker:** [Docker 운영 안내](docs/docker-nas-operations.md)를 따르세요. 이 저장소의 별도 로컬 QA 환경은 `127.0.0.1:3025`에서 실행하며, 운영용 `3020`과 SQLite 볼륨·로그인 세션을 공유하지 않습니다. [QA 운영 안내](docs/qa-3025.md)에 실행·업데이트·진단 방법이 있습니다.
 
+**접속 허용 목록:** `CHURCH_ALLOWED_ORIGINS`에는 스킴·호스트·포트가 일치하는 사이트 주소만 쉼표로 구분해 지정합니다. 안정화 Compose는 3020 루프백 주소, QA Compose는 3025 루프백 주소만 기본 허용합니다. NAS에서는 `compose.nas.yaml`을 함께 사용하고 `CHURCH_ALLOWED_ORIGINS=https://events.example.test`의 예시 주소를 실제 HTTPS 도메인으로 바꿉니다. 환경값이 비었거나 잘못된 운영 설정은 요청과 healthcheck를 통과하지 못합니다. 프록시에서 공개 Host를 보존하고 앱 포트는 루프백에 유지하세요. 구체적인 값은 [환경변수 예제](.env.example)를 참고하세요.
+
 **검증:** `pnpm exec tsc --noEmit`, `pnpm exec vitest run tests/`로 검사합니다. 기본 테스트는 외부 AI·Google 계정을 연결하지 않아도 실행할 수 있습니다. 차량 계산용 Python 의존성은 Docker 이미지에 포함됩니다. AI 답변, Google 연동, 신고 메일은 별도 설정이 필요합니다.
 
 ## 화면 미리보기

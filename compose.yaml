@@ -6,6 +6,8 @@ services:
     restart: unless-stopped
     ports:
       - "${CHURCH_BIND_IP:-127.0.0.1}:${CHURCH_PORT:-3020}:3000"
+    environment:
+      CHURCH_ALLOWED_ORIGINS: "${CHURCH_ALLOWED_ORIGINS-http://127.0.0.1:${CHURCH_PORT:-3020},http://localhost:${CHURCH_PORT:-3020}}"
     volumes:
       - state:/data
     cpus: 1.0
@@ -15,7 +17,7 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/auth/session').then(async r=>{if(!r.ok || (await r.json()).profile!==null)process.exit(1)}).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "scripts/docker-healthcheck.mjs"]
       interval: 15s
       timeout: 5s
       retries: 4

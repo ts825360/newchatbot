@@ -97,31 +97,40 @@ try {
 
     $net = "nowchatbot-sec-audit-net-$id"
     $app = "nowchatbot-sec-audit-app-$id"
+    $unconfigured = "nowchatbot-sec-audit-unconfigured-$id"
+    $boundaryCheck = Join-Path $source 'scripts/check-nas-request-boundary.mjs'
+    $solverTest = Join-Path $source 'tests/transport_solver_test.py'
     docker network create --internal $net | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Cannot create an internal test network.' }
     try {
-      docker run --detach --rm --name $app --network $net --network-alias audit-app --cap-drop ALL --security-opt no-new-privileges --tmpfs '/data:rw,uid=1000,gid=1000,mode=0700' $image | Out-Null
+      docker run --detach --rm --name $app --network $net --cap-drop ALL --security-opt no-new-privileges --tmpfs '/data:rw,uid=1000,gid=1000,mode=0700' --mount "type=bind,source=$boundaryCheck,target=/audit/request-boundary.mjs,readonly" -e 'CHURCH_ALLOWED_ORIGINS=https://events.example.test,http://127.0.0.1:3000' $image | Out-Null
       if ($LASTEXITCODE -ne 0) { throw 'Cannot start isolated audit target.' }
       $ready = $false
       for ($i = 0; $i -lt 20 -and !$ready; $i++) {
-        docker exec $app node -e "fetch('http://127.0.0.1:3000/api/auth/session').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
+        docker exec $app node scripts/docker-healthcheck.mjs
         $ready = $LASTEXITCODE -eq 0
         if (!$ready) { Start-Sleep -Seconds 1 }
       }
       if (!$ready) { throw 'Isolated audit target never became ready.' }
-      Invoke-Scan 'http-headers' @('exec',$app,'node','-e',@'
-(async () => {
-  const checks = ["x-frame-options", "x-content-type-options", "referrer-policy", "content-security-policy", "x-powered-by"];
-  for (const path of ["/login", "/workspace", "/api/auth/session", "/_next/image"]) {
-    const r = await fetch("http://127.0.0.1:3000" + path, { redirect: "manual" });
-    console.log(JSON.stringify({ path, status: r.status, headers: Object.fromEntries(checks.map(k => [k, r.headers.get(k)])) }));
-  }
-  console.log(JSON.stringify({ node: process.version, sqlite: process.versions.sqlite }));
-})().catch(() => { process.exitCode = 1; });
-'@)
-      Invoke-Scan 'zap-baseline' @('run','--rm','--network',$net,'--mount',"type=bind,source=$out,target=/zap/wrk",$zap,'zap-baseline.py','-t','http://audit-app:3000','-m','1','-T','3','-J','zap.json','-r','zap.html')
+      Invoke-Scan 'request-boundary' @('exec',$app,'node','/audit/request-boundary.mjs')
+      Invoke-Scan 'transport-solver' @('run','--rm','--network','none','--mount',"type=bind,source=$solverTest,target=/app/tests/transport_solver_test.py,readonly",'--entrypoint','/app/.local/transport-venv/bin/python',$image,'-B','/app/tests/transport_solver_test.py')
+      Invoke-Scan 'zap-baseline' @('run','--rm','--network',"container:$app",'--mount',"type=bind,source=$out,target=/zap/wrk",$zap,'zap-baseline.py','-t','http://127.0.0.1:3000','-m','1','-T','3','-J','zap.json','-r','zap.html')
+
+      docker run --detach --rm --name $unconfigured --network none --cap-drop ALL --security-opt no-new-privileges --tmpfs '/data:rw,uid=1000,gid=1000,mode=0700' --mount "type=bind,source=$boundaryCheck,target=/audit/request-boundary.mjs,readonly" -e 'CHURCH_REQUIRE_HTTPS=1' $image | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw 'Cannot start unconfigured audit target.' }
+      for ($i = 0; $i -lt 20; $i++) {
+        docker exec $unconfigured node /audit/request-boundary.mjs --missing-config *> (Join-Path $out 'request-boundary-unconfigured.log')
+        $scopeMap['request-boundary-unconfigured'] = $LASTEXITCODE
+        if ($LASTEXITCODE -eq 0) { break }
+        Start-Sleep -Seconds 1
+      }
+      if ($scopeMap['request-boundary-unconfigured'] -ne 0) { throw 'Unconfigured target did not deny requests as expected.' }
+      docker exec $unconfigured node scripts/docker-healthcheck.mjs
+      $scopeMap['healthcheck-unconfigured'] = $LASTEXITCODE
+      if ($LASTEXITCODE -ne 1) { throw 'Unconfigured target did not fail its healthcheck as expected.' }
     } finally {
       docker rm -f $app 2>$null | Out-Null
+      docker rm -f $unconfigured 2>$null | Out-Null
       docker network rm $net 2>$null | Out-Null
     }
   }

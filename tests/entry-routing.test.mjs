@@ -1,8 +1,8 @@
 import { expect, it } from "vitest";
 import nextConfig from "../next.config.mjs";
 
-it("redirects the root to login before rendering a page", async () => {
-  expect(await nextConfig.redirects?.() ?? []).toContainEqual({ source: "/", destination: "/login", permanent: false });
+it("does not redirect before the request guard can validate the host", async () => {
+  expect(await nextConfig.redirects?.() ?? []).toEqual([]);
 });
 
 it("sets browser security headers without replacing the API attachment policy", async () => {

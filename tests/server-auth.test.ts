@@ -26,7 +26,7 @@ const input = (inviteCode: string, username = "new-member") => ({ inviteCode, us
 function request(action: string, body?: unknown, cookie?: string, headers: Record<string, string> = {}) {
   return new Request(`http://localhost/api/auth/${action}`, {
     method: body === undefined ? "GET" : "POST",
-    headers: { ...(body === undefined ? {} : { "content-type": "application/json", origin: "http://localhost" }), ...(cookie ? { cookie } : {}), ...headers },
+    headers: { host: "localhost", ...(body === undefined ? {} : { "content-type": "application/json", origin: "http://localhost" }), ...(cookie ? { cookie } : {}), ...headers },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
 }
@@ -188,6 +188,7 @@ describe("opaque server sessions", () => {
 
   it("makes production cookies Secure and rejects persisted development users", async () => {
     const manager = await seed();
+    vi.stubEnv("CHURCH_ALLOWED_ORIGINS", "http://localhost");
     vi.stubEnv("NODE_ENV", "production");
     const result = await post("login", { username: "manager", password });
     expect(result.response.headers.get("set-cookie")).toContain("Secure");

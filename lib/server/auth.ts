@@ -77,6 +77,12 @@ function cookieToken(request: Request): string | null {
   const token = values[0].slice(name.length + 1);
   return /^[A-Za-z0-9_-]{43}$/.test(token) ? token : null;
 }
+
+export function sessionCookieBinding(request: Request) {
+  const token = cookieToken(request);
+  if (!token) throw new ApiError(401, "로그인이 필요합니다.");
+  return sha256(`${sessionCookieName()}=${token}`);
+}
 function sessionCookie(token: string, expiresAt: number): string {
   return `${sessionCookieName()}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.max(0, Math.floor((expiresAt - Date.now()) / 1000))}; Expires=${new Date(expiresAt).toUTCString()}${process.env.NODE_ENV === "production" ? "; Secure" : ""}`;
 }

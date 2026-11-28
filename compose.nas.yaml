@@ -1,0 +1,5 @@
+services:
+  app:
+    environment:
+      CHURCH_ALLOWED_ORIGINS: "${CHURCH_ALLOWED_ORIGINS:?Set the exact public HTTPS origin for the NAS}"
+      CHURCH_REQUIRE_HTTPS: "1"
