@@ -12,7 +12,7 @@ export function proxy(request: NextRequest) {
   const mutation = !["GET", "HEAD", "OPTIONS"].includes(request.method);
   if (!isApprovedRequestOrigin(request.headers, site, mutation)) return deny(403);
   if (request.nextUrl.pathname === "/") {
-    return new Response(null, { status: 307, headers: { Location: "/login", "Cache-Control": "no-store" } });
+    return NextResponse.redirect(new URL("/login", site), { status: 307, headers: { "Cache-Control": "no-store" } });
   }
 
   // The upstream router must not use unchecked forwarded values for absolute URLs.

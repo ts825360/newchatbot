@@ -33,6 +33,10 @@ const callback = "/api/integrations/google/callback";
 const cases = [
   ["allowed local host", "/login", {}, 200],
   ["allowed reverse proxy authority", "/login", { host: publicHost }, 200],
+  ["local root redirects to its own login", "/", { location: `http://${local}/login` }, 307],
+  ["public root redirects to the configured HTTPS login", "/", {
+    host: publicHost, extra: { "x-forwarded-host": "unlisted.example.test" }, location: `https://${publicHost}/login`,
+  }, 307],
   ["unknown host rejected before root redirect", "/", { host: "unlisted.example.test" }, 421],
   ["unknown host does not gain access from forwarding metadata", "/api/auth/session",
     { host: "unlisted.example.test", extra: { "x-forwarded-host": publicHost } }, 421],
@@ -46,6 +50,7 @@ const cases = [
 for (const [label, path, options, expected] of cases) {
   const reply = await send(path, options);
   assert.equal(reply.statusCode, expected, label);
+  if (options.location) assert.equal(new URL(reply.headers.location, options.location).href, options.location, label);
   console.log(JSON.stringify({ label, status: reply.statusCode }));
 }
 for (const path of ["/login", "/workspace", "/api/auth/session", "/_next/image"]) {

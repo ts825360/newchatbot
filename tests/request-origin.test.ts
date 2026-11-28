@@ -45,12 +45,15 @@ it("checks the configured origin's scheme and authority independently of forward
   expect(sanitized.headers.get("x-middleware-request-x-forwarded-host")).toBe("events.example.test");
   expect(sanitized.headers.get("x-middleware-request-x-forwarded-proto")).toBe("https");
   expect(sanitized.headers.get("x-middleware-request-forwarded")).toBeNull();
+  const root = proxy(request("events.example.test", "/", forged));
+  expect(root.status).toBe(307);
+  expect(root.headers.get("location")).toBe(site + "/login");
 });
 
 it("isolates the loopback deployment ports and preserves the OAuth navigation and root redirect", () => {
   configure("http://localhost:3025,http://127.0.0.1:3025");
   expect(proxy(request("localhost:3020")).status).toBe(421);
-  expect(proxy(request("localhost:3025", "/")).headers.get("location")).toBe("/login");
+  expect(proxy(request("localhost:3025", "/")).headers.get("location")).toBe("http://localhost:3025/login");
   expect(proxy(request("127.0.0.1:3025", "/api/auth/session")).status).toBe(200);
   expect(proxy(request("localhost:3025", callback, { "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate" })).status).toBe(200);
   expect(proxy(request("localhost:3025", "/api/chat", { "sec-fetch-site": "cross-site" }, "POST")).status).toBe(403);
