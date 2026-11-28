@@ -7,6 +7,8 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=nowchatbot-pnpm-11,target=/pnpm/store \
     pnpm install --frozen-lockfile --store-dir /pnpm/store
 COPY . .
+ARG NEXT_PUBLIC_GOOGLE_MAPS_EMBED_API_KEY
+ARG NEXT_PUBLIC_SUPPORT_EMAIL
 RUN CHURCH_STANDALONE=1 pnpm build
 
 FROM scratch AS transport-wheels
@@ -27,7 +29,7 @@ RUN apt-get update \
     && python3 -m venv .local/transport-venv \
     && install -d -o node -g node -m 0700 /data
 
-FROM runtime-base AS runtime
+FROM runtime-base AS app-runtime
 RUN --mount=type=bind,from=transport-wheels,target=/wheels \
     if test -f /wheels/transport-lock.txt; then \
       grep -F "$(tr -d '\r' < requirements-transport.txt | sed -n '/^ortools==/p') --hash=sha256:" /wheels/transport-lock.txt >/dev/null || exit 1; \
@@ -44,3 +46,8 @@ RUN install -d -o node -g node -m 0755 /app/.next/cache
 USER node
 EXPOSE 3000
 CMD ["node", "server.js"]
+
+FROM app-runtime AS qa-3025
+COPY scripts/seed-qa-3025.mjs ./scripts/
+
+FROM app-runtime AS runtime

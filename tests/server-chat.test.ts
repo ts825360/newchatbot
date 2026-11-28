@@ -7,7 +7,10 @@ import type { ConversationHistory } from "@/lib/conversation-store";
 import { requireUser } from "@/lib/server/auth";
 import { handleAssistantPreferences } from "@/lib/server/assistant-preferences";
 import { handleChat, handleChatConsent } from "@/lib/server/chat";
+import { readQaChatTraces, traceQaChat } from "@/lib/server/qa-chat-trace";
 import { readParticipantCount } from "@/lib/server/chat-work-reads";
+import { readCurrentSurveyTask, readSurveyWorkVersion } from "@/lib/server/chat-work-store";
+import { surveyVersionKey, surveyWorkspaceKey } from "@/lib/server/chat-survey-work-state";
 import { saveChatConsent } from "@/lib/server/chat-consent";
 import { createDatabase } from "@/lib/server/database";
 import { writeBatch } from "@/lib/server/records";
@@ -62,6 +65,387 @@ const append = (id: string, text: string, reference?: ChatMessageReference) => {
   return send({ ...good, userMessageId: id, userMessageText: text });
 };
 const providerBody = () => JSON.parse(String(fetchProvider.mock.lastCall?.[1]?.body));
+const functionCall = (name: string, args: object, n = 1) => Response.json({ status: "completed", output: [
+  { type: "function_call", call_id: `call_work_${n}`, name, arguments: JSON.stringify(args) },
+] });
+
+it("records only per-admin diagnostic metadata for a mocked tool turn and local read", async () => {
+  vi.stubEnv("CHURCH_QA_EVAL", "1");
+  expect(() => requireUser(request(), db)).toThrow("로그인이 필요합니다.");
+  alice = alice.replace("church_session=", "church_qa_session=");
+  fetchProvider.mockResolvedValueOnce(functionCall("get_preparation_status", {}))
+    .mockResolvedValueOnce(Response.json({ ...reply("합성 설명"), usage: { input_tokens: 500, output_tokens: 80, input_tokens_details: { cached_tokens: 100 } } }));
+  await traceQaChat("synthetic-admin", async () => {
+    expect((await append("diagnostic-planning", "가상 행사에서 어떤 준비부터 해야 할지 설명해 주세요")).status).toBe(200);
+    return Response.json({ ok: true });
+  });
+  await traceQaChat("synthetic-admin", () => append("diagnostic-local", "현재 준비 현황 확인 부탁"));
+  const [local, external] = readQaChatTraces("synthetic-admin");
+  expect(local).toMatchObject({ route: "preparation-read", providerCalls: 0, inputTokens: 0, outputTokens: 0, elapsedMs: expect.any(Number) });
+  expect(external).toMatchObject({ route: "advisor", providerCalls: 2, tools: ["get_preparation_status"],
+    toolAttempts: [{ name: "get_preparation_status", outcome: "executed" }], inputTokens: null, outputTokens: null, elapsedMs: expect.any(Number) });
+  expect(external.rounds[1]).toMatchObject({ model: "gpt-6-luna", inputTokens: 500, outputTokens: 80, estimatedTextUsd: 0.000081 });
+  expect(readQaChatTraces("another-admin")).toEqual([]);
+  expect(JSON.stringify([local, external])).not.toMatch(/가상 행사에서|합성 설명|SYNTHETIC_TEST_KEY|synthetic-admin/);
+});
+
+it("grounds planning advice in scoped preparation facts without forwarding raw records or creating work", async () => {
+  db.prepare("UPDATE rooms SET data_json=? WHERE id='room'").run(JSON.stringify({ id: "room", category: "retreat", name: "PRIVATE_EVENT_NAME", date: "2027-02-12", endDate: "2027-02-14" }));
+  const scope = { accountId: "alice", roomId: "room", conversationId: "thread" };
+  writeBatch(requireUser(request(), db), [{ key: privateToolKey(scope, "location"), version: "0", value: '{"location":"PRIVATE_VENUE_NOTE"}' }], "room", db);
+  fetchProvider.mockResolvedValueOnce(functionCall("get_preparation_status", {})).mockResolvedValueOnce(Response.json(rawReply(JSON.stringify({
+    kind: "plan", title: "설문과 일정 구상을 병행", summary: "응답을 받는 동안 기본 프로그램을 검토하세요.",
+    rows: [{ label: "인원 확인 후", detail: "차량과 객실 수를 확정하세요." }], rationale: "", proposals: [],
+  }))));
+  expect((await append("preparation-plan", "날짜와 장소만 정했는데 지금 무슨 준비부터 하면 좋아?")).status).toBe(200);
+  const output = JSON.parse(providerBody().input.at(-1).output);
+  expect(output).toMatchObject({ event: { category: "수련회", startDate: "2027-02-12", endDate: "2027-02-14" }, venue: { state: "saved" }, pastRecords: "not_searched" });
+  expect(JSON.stringify(fetchProvider.mock.calls)).not.toMatch(/PRIVATE_EVENT_NAME|PRIVATE_VENUE_NOTE|PRIVATE_OTHER_THREAD/);
+  expect(getHistory().conversations[0].messages.at(-1)).toMatchObject({ actions: expect.arrayContaining(["preparation-facts-used"]) });
+  expect(db.prepare("SELECT COUNT(*) AS total FROM chat_work_versions").get()?.total).toBe(0);
+});
+
+it("provides agenda and checklist details to the model without sending private titles, owners or notes", async () => {
+  db.prepare("UPDATE users SET permissions_json=? WHERE id='alice'").run(JSON.stringify(["viewRoom", "chat", "viewCalendar", "viewChecklist"]));
+  const insert = db.prepare("INSERT INTO records(key,owner_id,room_id,kind,data_json,updated_at) VALUES(?,?,'room',?,?,?)");
+  insert.run("preparation:room:events", null, "events", JSON.stringify({ version: 1, items: [
+    { id: "agenda", title: "PRIVATE_AGENDA", date: "2027-02-19", time: "", status: "pending", location: "", author: "", lastEditor: "", changeLog: "", memo: "PRIVATE_MEMO" },
+  ] }), now);
+  insert.run("room-work-v1:alice:room:checklist", "alice", "checklist", JSON.stringify({ version: 1, items: [
+    { id: "task", title: "PRIVATE_TASK", owner: "PRIVATE_OWNER", due: "2027-02-18", status: "inProgress", memo: "PRIVATE_MEMO" },
+  ] }), now);
+  fetchProvider.mockResolvedValueOnce(functionCall("get_preparation_status", {}))
+    .mockResolvedValueOnce(Response.json(reply("합성 점검 계획입니다.")));
+  expect((await append("grounded-detail", "우선순위가 높은 준비부터 제안해 주세요")).status).toBe(200);
+  const output = JSON.parse(providerBody().input.at(-1).output);
+  expect(output.calendar.facts.entries).toEqual([{ date: "2027-02-19", time: null, status: "pending" }]);
+  expect(output.checklist.facts.entries).toEqual([{ due: "2027-02-18", status: "inProgress" }]);
+  expect(JSON.stringify(fetchProvider.mock.calls)).not.toMatch(/PRIVATE_(AGENDA|TASK|MEMO|OWNER)/);
+});
+
+it("selects survey creation for a non-keyword request and reopens and patches the scoped work copy", async () => {
+  db.prepare("UPDATE rooms SET data_json=? WHERE id='room'").run(JSON.stringify({ id: "room", name: "PRIVATE_EVENT_LABEL" }));
+  fetchProvider.mockResolvedValueOnce(functionCall("create_survey_draft", {})).mockResolvedValueOnce(Response.json(reply("초안을 준비했어요.")));
+  expect((await append("meaning-work", "이번 행사에 누가 올 수 있는지 확인할 질문지를 준비해 줘")).status).toBe(200);
+  const created = getHistory().conversations[0].messages.at(-1)?.workProposal as any;
+  expect(created).toMatchObject({ kind: "survey", title: "PRIVATE_EVENT_LABEL 참가 설문", draft: { version: 1, items: expect.any(Array) } });
+  expect(JSON.stringify(fetchProvider.mock.calls)).not.toContain("PRIVATE_EVENT_LABEL");
+
+  fetchProvider.mockResolvedValueOnce(functionCall("get_work_draft", { mode: "regenerate" })).mockResolvedValueOnce(Response.json(reply("검토할 초안을 다시 만들었어요.")));
+  expect((await append("reopen-work", "설문 초안 다시 만들어줘")).status).toBe(200);
+  const rebuilt = getHistory().conversations[0].messages.at(-1)?.workProposal as any;
+  expect(rebuilt.draft).toMatchObject({ id: created.draft.id, version: 2, items: created.draft.items });
+
+  fetchProvider.mockResolvedValueOnce(functionCall("get_work_draft", { mode: "read" }))
+    .mockResolvedValueOnce(functionCall("update_survey_draft", { version: 2, operation: "remove", number: 2, title: null, required: null, options: null, other: null }, 2))
+    .mockResolvedValueOnce(Response.json(reply("두 번째 문항만 삭제했어요.")));
+  expect((await append("patch-work", "두 번째 문항은 뺄까 해. 빼줘.")).status).toBe(200);
+  const edited = getHistory().conversations[0].messages.at(-1)?.workProposal as any;
+  expect(edited.draft).toMatchObject({ id: created.draft.id, version: 3 });
+  expect(edited.draft.items).toEqual(created.draft.items.filter((item: { title: string }) => item.title !== "소속"));
+});
+
+it("uses preparation evidence and preserves a private survey through edit, redisplay and status without creating a Google Form", async () => {
+  db.prepare("UPDATE rooms SET data_json=? WHERE id='room'").run(JSON.stringify({ id: "room", name: "PRIVATE_EVENT_LABEL", date: "2027-02-12" }));
+  fetchProvider.mockResolvedValueOnce(functionCall("get_preparation_status", {}))
+    .mockResolvedValueOnce(functionCall("create_survey_draft", {}, 2))
+    .mockResolvedValueOnce(Response.json(reply("이번 행사 날짜를 확인했어요.")));
+  const question = "무엇을 먼저 준비할지 현재 기록을 확인하고 누가 올 수 있는지 묻는 질문지도 준비해 줘";
+  expect((await append("compound-intake", question)).status).toBe(200);
+  const initial = getHistory().conversations[0].messages.at(-1)!;
+  expect(initial).toMatchObject({ actions: ["preparation-facts-used"], workProposal: { kind: "survey", draft: { version: 1 } } });
+  const initialDraft = initial.workProposal?.kind === "survey" ? initial.workProposal.draft! : null!;
+  expect(JSON.stringify(fetchProvider.mock.calls)).not.toContain("PRIVATE_EVENT_LABEL");
+  expect((await send({ ...good, userMessageId: "compound-intake", userMessageText: question })).status).toBe(200);
+  expect(fetchProvider).toHaveBeenCalledTimes(3);
+
+  fetchProvider.mockResolvedValueOnce(functionCall("get_work_draft", { mode: "read" }))
+    .mockResolvedValueOnce(functionCall("update_survey_draft", {
+      version: 1, operation: "update", number: 2, title: null, required: false, options: null, other: null,
+    }, 2))
+    .mockResolvedValueOnce(Response.json(reply("수정안을 준비했어요.")));
+  expect((await append("edit-intake", "두 번째 문항만 선택으로 바꿔줘")).status).toBe(200);
+  const edited = getHistory().conversations[0].messages.at(-1)?.workProposal;
+  expect(edited).toMatchObject({ kind: "survey", draft: { id: initialDraft.id, version: 2 } });
+  const draft = edited?.kind === "survey" ? edited.draft! : null!;
+  expect(draft.items.filter(item => item.id !== "department")).toEqual(initialDraft.items.filter(item => item.id !== "department"));
+  expect(draft.items.find(item => item.id === "department")).toMatchObject({ required: false, title: "소속" });
+
+  // An unrelated artifact must not shadow an explicit request for a survey.
+  expect((await append("other-work-kind", "타임테이블을 만들어줘")).status).toBe(200);
+  saveChatConsent(db, "alice", false);
+  expect((await append("show-intake", "설문 초안 다시 보여줘")).status).toBe(200);
+  expect(getHistory().conversations[0].messages.at(-1)?.workProposal).toMatchObject({ draft });
+  expect((await append("status-intake", "설문 진행 상태 알려줘")).status).toBe(200);
+  expect(getHistory().conversations[0].messages.at(-1)?.text).toMatch(/버전 2.*검토/);
+  expect(fetchProvider).toHaveBeenCalledTimes(6);
+  expect(db.prepare("SELECT count(*) AS n FROM chat_work_versions").get()?.n).toBe(2);
+  expect(db.prepare("SELECT count(*) AS n FROM google_form_drafts").get()?.n).toBe(0);
+});
+
+it("only exposes a derived survey status tool result and rejects revocation between tool and final reply", async () => {
+  expect((await append("local-survey-first", "우리 설문폼을 만들어줘")).status).toBe(200);
+  fetchProvider.mockResolvedValueOnce(functionCall("get_survey_work_status", {}))
+    .mockImplementationOnce(async () => {
+      saveChatConsent(db, "alice", false);
+      return Response.json(reply("현재 검토할 초안이 있습니다."));
+    });
+  expect((await append("semantic-work-status", "최근에 준비한 참석 조사는 지금 어느 단계에 있는지 설명해 줘")).status).toBe(423);
+  const output = JSON.parse(providerBody().input.at(-1).output);
+  expect(output).toMatchObject({ found: true, kind: "survey", version: 1, status: "review_pending", goal: "participant_registration" });
+  expect(JSON.stringify(output)).not.toMatch(/PRIVATE|workId|formId|응답자|연락처/);
+  expect(getHistory().conversations[0].messages.at(-1)?.sender).toBe("user");
+});
+
+it("uses the database lifecycle rather than the model's contradictory external creation claim", async () => {
+  expect((await append("lifecycle-create", "우리 설문폼을 만들어줘")).status).toBe(200);
+  fetchProvider.mockResolvedValueOnce(functionCall("get_survey_work_status", {}))
+    .mockResolvedValueOnce(Response.json(reply("Google Forms 생성 기록이 확인됩니다.")));
+  expect((await append("lifecycle-read", "조금 전에 만든 참석 조사는 어느 단계까지 처리되었나요?")).status).toBe(200);
+  expect(getHistory().conversations[0].messages.at(-1)).toMatchObject({
+    workResult: { kind: "survey", operation: "status", version: 1, status: "review_pending" },
+  });
+  expect(getHistory().conversations[0].messages.at(-1)?.text).not.toContain("생성 기록이 확인됩니다");
+  expect(JSON.parse(providerBody().input.at(-1).output)).toMatchObject({
+    lifecycle: { draft: "saved", approval: "not_recorded", externalCreation: "not_recorded", publication: "not_checked", responseCollection: "not_checked" },
+  });
+});
+
+it("preserves all branches when editing two fields located by their labels and matching original numbers", async () => {
+  expect((await append("scoped-options-create", "우리 설문폼을 만들어줘")).status).toBe(200);
+  const first = getHistory().conversations[0].messages.at(-1)?.workProposal;
+  if (first?.kind !== "survey" || !first.draft) throw new Error("Missing draft");
+  const change = (id: string) => {
+    const questions = first.draft!.items.filter(item => item.kind !== "section");
+    const index = questions.findIndex(item => item.id === id);
+    return { operation: "update", field: questions[index].title, number: index + 1, required: false, title: null, options: null, other: null };
+  };
+  fetchProvider.mockResolvedValueOnce(functionCall("get_work_draft", { mode: "read" }))
+    .mockResolvedValueOnce(functionCall("patch_survey_draft", { version: 1, changes: [change("department"), change("lodging")] }, 2))
+    .mockResolvedValueOnce(Response.json(reply("두 문항을 검토할 수 있어요.")));
+  expect((await append("scoped-options-edit", "지금 질문지에서 부서와 숙박 선택은 건너뛸 수 있게 해줘")).status).toBe(200);
+  const revised = getHistory().conversations[0].messages.at(-1)?.workProposal;
+  expect(revised).toMatchObject({ kind: "survey", draft: { id: first.draft.id, version: 2,
+    items: first.draft.items.map(item => ["department", "lodging"].includes(item.id) ? { ...item, required: false } : item) } });
+});
+
+it("preserves model explanation and rationale separately from a server-verified survey card", async () => {
+  fetchProvider.mockResolvedValueOnce(functionCall("create_survey_draft", {})).mockResolvedValueOnce(Response.json(rawReply(JSON.stringify({
+    kind: "plan", title: "참석 수요 확인", summary: "응답 마감 뒤에 인력을 계산하세요.",
+    rows: [{ label: "활용", detail: "차량과 숙소 수요를 나눠 보세요." }], rationale: "신청과 배정의 기준일을 분리합니다.", proposals: [],
+  }))));
+  expect((await append("survey-and-explanation", "참석 신청 질문지를 준비하고 응답을 어떻게 활용할지도 설명해 줘")).status).toBe(200);
+  expect(getHistory().conversations[0].messages.at(-1)).toMatchObject({
+    text: "응답 마감 뒤에 인력을 계산하세요.",
+    advisor: { rationale: "신청과 배정의 기준일을 분리합니다.", rows: [{ label: "활용", detail: "차량과 숙소 수요를 나눠 보세요." }] },
+    workResult: { kind: "survey", operation: "create", version: 1 }, workProposal: { kind: "survey", draft: { version: 1 } },
+  });
+});
+
+it("patches several questions selected by purpose in one new version without shifting original references", async () => {
+  expect((await append("batch-survey", "우리 설문폼을 만들어줘")).status).toBe(200);
+  const first = getHistory().conversations[0].messages.at(-1)?.workProposal;
+  if (first?.kind !== "survey" || !first.draft) throw new Error("Missing draft");
+  const patch = { title: null, required: null, options: null, other: null };
+  fetchProvider.mockResolvedValueOnce(functionCall("get_preparation_status", {}))
+    .mockResolvedValueOnce(functionCall("get_survey_work_status", {}, 2))
+    .mockResolvedValueOnce(functionCall("get_work_draft", { mode: "read" }, 3))
+    .mockResolvedValueOnce(functionCall("patch_survey_draft", { version: 1, changes: [
+      { ...patch, operation: "remove", field: "gender", number: null },
+      { ...patch, operation: "update", field: "lodging", number: null, required: false },
+    ] }, 4)).mockResolvedValueOnce(functionCall("get_survey_work_status", {}, 5))
+    .mockResolvedValueOnce(Response.json(reply("후속 배정과 별개로 문항을 검토하세요.")));
+  expect((await append("batch-survey-edit", "준비 기록을 참고해서 성별은 빼고, 어느 방을 사용하는지는 원할 때만 답하게 해줘")).status).toBe(200);
+  const last = getHistory().conversations[0].messages.at(-1)?.workProposal;
+  if (last?.kind !== "survey" || !last.draft) throw new Error("Missing revised draft");
+  expect(last.draft).toMatchObject({ id: first.draft.id, version: 2 });
+  expect(last.draft.items).toEqual(first.draft.items.flatMap(item => item.id === "gender" ? [] : [item.id === "lodging" ? { ...item, required: false } : item]));
+  expect(db.prepare("SELECT COUNT(*) AS total FROM chat_work_versions").get()?.total).toBe(2);
+  const outline = JSON.parse(providerBody().input.find((item: { call_id?: string; type?: string }) => item.type === "function_call_output" && item.call_id === "call_work_3").output);
+  expect(outline.questions).toEqual(expect.arrayContaining([expect.objectContaining({ key: "gender" }), expect.objectContaining({ key: "lodging" })]));
+  expect(JSON.parse(providerBody().input.at(-1).output)).toMatchObject({ status: "staged_for_review", version: 2 });
+  expect(providerBody()).toMatchObject({ tool_choice: "none", max_output_tokens: 1800 });
+  expect(fetchProvider).toHaveBeenCalledTimes(6);
+});
+
+it.each(["protected", "stale", "duplicate"] as const)("rolls back a survey patch containing a %s target", async failure => {
+  expect((await append("batch-atomic-survey", "우리 설문폼을 만들어줘")).status).toBe(200);
+  const first = String(db.prepare("SELECT data_json FROM chat_work_versions").get()?.data_json);
+  const patch = { title: null, required: null, options: null, other: null };
+  fetchProvider.mockResolvedValueOnce(functionCall("get_work_draft", { mode: "read" }))
+    .mockResolvedValueOnce(functionCall("patch_survey_draft", { version: failure === "stale" ? 9 : 1, changes: [
+      { ...patch, operation: "remove", field: "gender", number: null },
+      { ...patch, operation: "remove", field: failure === "duplicate" ? "gender" : "outbound-method", number: null },
+    ] }, 2));
+  expect((await append("batch-atomic-patch", "설문 내용 두 가지를 바꿔줘")).status).toBe(failure === "stale" ? 409 : 422);
+  expect(db.prepare("SELECT data_json FROM chat_work_versions").all()).toEqual([{ data_json: first }]);
+  expect(getHistory().conversations[0].messages.at(-1)?.sender).toBe("user");
+  expect(fetchProvider).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  "준비 현황을 확인해 줘. 참가 설문도 만들어 줘.",
+  "현재 준비 상황을 확인하고, 참석 여부를 조사할 설문 초안도 만들어줘. 문항을 이렇게 구성한 이유도 설명해줘.",
+  "현재 준비 현황 확인 부탁. 다른 결과물로 참석 조사 초안과 문항 구성 근거도.",
+  "준비 상황 확인 및 참가 신청 양식 초안과 문항 선택 근거 부탁합니다.",
+  "준비 현황을 알려줘. 체크리스트에 보여줘. 참가 설문 초안과 구성 이유도.",
+])("does not end a compound status request with just a local report: %s", async (question) => {
+  const stored = getHistory();
+  stored.conversations[0].messages.push({ id: "mixed-local", sender: "user", text: question, time: now });
+  write(stored);
+  const body = { ...good, userMessageId: "mixed-local", userMessageText: question };
+  saveChatConsent(db, "alice", false);
+  expect((await send(body)).status).toBe(423);
+  expect((await send({ ...body, analyzeCompound: true })).status).toBe(423);
+  expect(fetchProvider).not.toHaveBeenCalled();
+  saveChatConsent(db, "alice", true);
+  fetchProvider.mockResolvedValueOnce(functionCall("get_preparation_status", {}))
+    .mockResolvedValueOnce(functionCall("create_survey_draft", {}, 2))
+    .mockResolvedValueOnce(Response.json(reply("날짜는 미정입니다. 참석 여부를 먼저 물으면 불참자는 후속 문항에 답하지 않아도 됩니다.")));
+  expect((await send(body)).status).toBe(200);
+  expect(getHistory().conversations[0].messages.at(-1)).toMatchObject({
+    text: "날짜는 미정입니다. 참석 여부를 먼저 물으면 불참자는 후속 문항에 답하지 않아도 됩니다.",
+    workResult: { kind: "survey", operation: "create" }, workProposal: { kind: "survey" },
+  });
+  saveChatConsent(db, "alice", false);
+  expect((await append("show-compound-draft", "설문 초안 다시 보여줘")).status).toBe(200);
+  expect(getHistory().conversations[0].messages.at(-1)?.workProposal).toMatchObject({ kind: "survey", draft: { version: 1 } });
+  expect(fetchProvider).toHaveBeenCalledTimes(3);
+});
+
+it("keeps missing preparation records distinct from a confirmed count or unfinished work", async () => {
+  saveChatConsent(db, "alice", false);
+  db.prepare("UPDATE users SET permissions_json=? WHERE id='alice'").run(JSON.stringify(["viewRoom", "chat", "viewChecklist"]));
+  expect((await append("prep-no-records", "현재 준비 상황 확인 부탁해요")).status).toBe(200);
+  const saved = getHistory().conversations[0].messages.at(-1);
+  expect(saved?.advisor?.rows).toEqual(expect.arrayContaining([
+    { label: "참가자", detail: "실제 참가 명단 미확인" },
+    { label: "준비 체크리스트", detail: "체크리스트 기록 없음 · 준비 여부 미확인" },
+  ]));
+  expect(saved?.workProposal).toBeUndefined();
+  expect(fetchProvider).not.toHaveBeenCalled();
+});
+
+it("does not forward a compound preparation request containing contact data even with both confirmations", async () => {
+  const question = "준비 현황을 확인해 줘. 가상 연락처 010-0000-0000도 설문에 넣어줘.";
+  const stored = getHistory();
+  stored.conversations[0].messages.push({ id: "mixed-private", sender: "user", text: question, time: now });
+  write(stored);
+  expect((await send({ ...good, userMessageId: "mixed-private", userMessageText: question, analyzeCompound: true })).status).toBe(422);
+  expect(fetchProvider).not.toHaveBeenCalled();
+});
+
+it("isolates survey work and Forms status across owners, rooms and conversations with overlapping IDs", async () => {
+  expect((await append("scope-survey", "우리 설문폼을 만들어줘")).status).toBe(200);
+  const proposal = getHistory().conversations[0].messages.at(-1)?.workProposal;
+  if (proposal?.kind !== "survey" || !proposal.draft) throw new Error("Missing survey fixture");
+  const work = proposal.draft;
+  const scope = { accountId: "alice", roomId: "room", conversationId: "thread" };
+  cookie("bob");
+  const history = JSON.stringify(getHistory());
+  const saveHistory = db.prepare("INSERT INTO records(key,owner_id,room_id,kind,data_json,updated_at) VALUES(?,?,?,'conversations',?,?)");
+  saveHistory.run("conversations:bob:room", "bob", "room", history, now);
+  saveHistory.run("conversations:alice:other-room", "alice", "other-room", history, now);
+  const claim = db.prepare("INSERT INTO google_form_drafts(user_id,google_subject_hash,scope_key,title_hash,form_id,completed) VALUES(?,'synthetic',?,?,?,?)");
+  claim.run("bob", surveyWorkspaceKey(scope), surveyVersionKey(work), "FICTIONAL_FORM", 1);
+  claim.run("alice", surveyWorkspaceKey({ ...scope, roomId: "other-room" }), surveyVersionKey(work), "FICTIONAL_FORM", 1);
+  expect(readCurrentSurveyTask(db, scope)).toMatchObject({ status: "review_pending", version: 1 });
+  for (const foreign of [{ ...scope, accountId: "bob" }, { ...scope, roomId: "other-room" }, { ...scope, conversationId: "other" }]) {
+    expect(readCurrentSurveyTask(db, foreign)).toBeNull();
+    expect(() => readSurveyWorkVersion(db, foreign, work.id, 1)).toThrow();
+  }
+  claim.run("alice", surveyWorkspaceKey(scope), surveyVersionKey(work), null, 0);
+  expect(readCurrentSurveyTask(db, scope)?.status).toBe("creation_unconfirmed");
+  const update = db.prepare("UPDATE google_form_drafts SET form_id=?,completed=? WHERE user_id='alice' AND scope_key=? AND title_hash=?");
+  update.run("FICTIONAL_FORM", 0, surveyWorkspaceKey(scope), surveyVersionKey(work));
+  expect(readCurrentSurveyTask(db, scope)?.status).toBe("questions_unconfirmed");
+  update.run("FICTIONAL_FORM", 1, surveyWorkspaceKey(scope), surveyVersionKey(work));
+  expect(readCurrentSurveyTask(db, scope)).toMatchObject({ status: "unpublished_form_created", unconfirmed: ["publication", "response_collection"] });
+  saveChatConsent(db, "alice", false);
+  expect((await append("scope-survey-status", "설문 진행 상태 알려줘")).status).toBe(200);
+  expect(getHistory().conversations[0].messages.at(-1)?.text).toContain("게시·응답 수집 여부는 확인하지 않았습니다");
+  expect(fetchProvider).not.toHaveBeenCalled();
+});
+
+it("does not implicitly pick up a cancelled survey or send a new semantic survey request without consent", async () => {
+  expect((await append("cancel-create-survey", "우리 설문폼을 만들어줘")).status).toBe(200);
+  expect((await append("cancel-survey", "방금 요청은 취소해줘")).status).toBe(200);
+  fetchProvider.mockResolvedValueOnce(functionCall("get_work_draft", { mode: "show" }))
+    .mockResolvedValueOnce(Response.json(reply("이어갈 작업이 없습니다.")));
+  expect((await append("cancel-follow", "방금 그 초안을 다시 보여줘")).status).toBe(200);
+  expect(JSON.parse(providerBody().input.at(-1).output)).toEqual({ found: false, kind: "survey" });
+  saveChatConsent(db, "alice", false);
+  expect((await append("explicit-cancelled-survey", "설문 초안 다시 보여줘")).status).toBe(200);
+  expect(getHistory().conversations[0].messages.at(-1)?.workProposal).toMatchObject({ draft: { version: 1 } });
+  expect((await append("unconsented-new-work", "참석 여부를 조사할 질문지를 별도로 써 줘")).status).toBe(423);
+  expect(fetchProvider).toHaveBeenCalledTimes(2);
+});
+
+it("does not implicitly reuse a saved survey when a new topic is declared", async () => {
+  expect((await append("first-topic-survey", "우리 설문폼을 만들어줘")).status).toBe(200);
+  fetchProvider.mockResolvedValueOnce(functionCall("get_work_draft", { mode: "read" }))
+    .mockResolvedValueOnce(Response.json(reply("새 주제를 시작했어요.")));
+  expect((await append("new-topic", "새 질문이야. 장소를 검토할 때 고려할 기준은 뭐야?")).status).toBe(200);
+  expect(JSON.parse(providerBody().input.at(-1).output)).toEqual({ found: false, kind: "survey" });
+  expect(getHistory().conversations[0].messages.at(-1)?.workProposal).toBeUndefined();
+});
+
+it("persists ten distinct numbered display rows without making them approval proposals", async () => {
+  const rows = Array.from({ length: 10 }, (_, index) => ({ label: `항목 ${index + 1}`, detail: `확인 사항 ${index + 1}` }));
+  fetchProvider.mockResolvedValueOnce(Response.json(rawReply(JSON.stringify({
+    version: 2, kind: "list", title: "행사 준비 10가지", summary: "준비 항목을 정리했어요.", rows, rationale: "", proposals: [],
+  }))));
+  expect((await append("ten-items", "가상 행사에서 확인할 일 10가지를 나열해 줘")).status).toBe(200);
+  expect(getHistory().conversations[0].messages.at(-1)).toMatchObject({ advisor: { version: 2, kind: "list", rows, proposals: [] } });
+  expect(providerBody().text.format.name).toBe("event_advisor_reply_v2");
+});
+
+it("adopts a title-only survey as a copy without sending its label, and keeps the same ID on another turn", async () => {
+  const history = getHistory();
+  history.conversations[0].messages.push({ id: `prep-${"a".repeat(64)}`, sender: "assistant", time: now, text: "이전 설문", workProposal: { kind: "survey", title: "PRIVATE_LEGACY_LABEL" } });
+  db.prepare("UPDATE records SET data_json=? WHERE key='conversations:alice:room'").run(JSON.stringify(history));
+  fetchProvider.mockResolvedValueOnce(functionCall("get_work_draft", { mode: "show" })).mockResolvedValueOnce(Response.json(reply("이전 초안이에요.")));
+  expect((await append("show-legacy-survey", "아까 만들었던 초안 열어줘")).status).toBe(200);
+  const first = getHistory().conversations[0].messages.at(-1)?.workProposal;
+  expect(first).toMatchObject({ kind: "survey", title: "PRIVATE_LEGACY_LABEL", draft: { version: 1 } });
+  fetchProvider.mockResolvedValueOnce(functionCall("get_work_draft", { mode: "regenerate" })).mockResolvedValueOnce(Response.json(reply("다시 보여드려요.")));
+  expect((await append("renew-legacy-survey", "같은 조건으로 다시 만들어 줘")).status).toBe(200);
+  expect(getHistory().conversations[0].messages.at(-1)?.workProposal).toMatchObject({ draft: { id: first?.kind === "survey" && first.draft?.id, version: 2 } });
+  expect(JSON.stringify(fetchProvider.mock.calls)).not.toContain("PRIVATE_LEGACY_LABEL");
+});
+
+it("never applies an ordinal from a quoted older survey to the latest question ordering", async () => {
+  expect((await append("create-before-edit", "우리 설문폼을 만들어줘")).status).toBe(200);
+  const first = getHistory().conversations[0].messages.at(-1)!;
+  const remove = (version: number, number: number) => ({ version, number, operation: "remove", title: null, required: null, options: null, other: null });
+  fetchProvider.mockResolvedValueOnce(functionCall("get_work_draft", { mode: "read" }))
+    .mockResolvedValueOnce(functionCall("update_survey_draft", remove(1, 4), 2)).mockResolvedValueOnce(Response.json(reply("검토본입니다.")));
+  expect((await append("remove-gender", "4번을 삭제해줘")).status).toBe(200);
+  fetchProvider.mockResolvedValueOnce(functionCall("get_work_draft", { mode: "read" }))
+    .mockResolvedValueOnce(functionCall("update_survey_draft", remove(2, 5), 2));
+  expect((await append("stale-ordinal", "5번 문항 삭제해줘", { kind: "reply", messageId: first.id })).status).toBe(409);
+  expect(db.prepare("SELECT MAX(version) AS latest FROM chat_work_versions").get()?.latest).toBe(2);
+  fetchProvider.mockResolvedValueOnce(functionCall("get_work_draft", { mode: "show" })).mockResolvedValueOnce(Response.json(reply("인용한 버전입니다.")));
+  expect((await append("read-quoted-snapshot", "이 버전을 다시 열어줘", { kind: "reply", messageId: first.id })).status).toBe(200);
+  expect(getHistory().conversations[0].messages.at(-1)?.workProposal).toEqual(first.workProposal);
+  expect(db.prepare("SELECT COUNT(*) AS n FROM chat_work_versions").get()?.n).toBe(2);
+});
+
+it("does not save a staged work version if the model fails, or disclose a draft from an unrelated conversation", async () => {
+  fetchProvider.mockResolvedValueOnce(functionCall("create_survey_draft", {})).mockResolvedValueOnce(Response.json({ status: "failed", output: [] }));
+  expect((await append("model-failed-work", "참석자 접수에 필요한 질문지 준비해 줘.")).status).toBe(502);
+  expect(db.prepare("SELECT COUNT(*) AS total FROM chat_work_versions").get()?.total).toBe(0);
+  expect((await append("local-work-copy", "우리 설문폼을 만들어줘")).status).toBe(200);
+  const history = getHistory();
+  const second = history.conversations[1];
+  const question = "방금 그 초안 다시 보여줘";
+  second.messages.push({ id: "other-work", sender: "user", text: question, time: now });
+  write(history);
+  fetchProvider.mockResolvedValueOnce(functionCall("get_work_draft", { mode: "show" })).mockResolvedValueOnce(Response.json(reply("이 대화에는 이전 작업이 없어요.")));
+  expect((await send({ ...good, conversationId: second.id, userMessageId: "other-work", userMessageText: question })).status).toBe(200);
+  expect(providerBody().input.at(-1)).toMatchObject({ type: "function_call_output", output: JSON.stringify({ found: false, kind: "survey" }) });
+  expect(getHistory().conversations[1].messages.at(-1)?.workProposal).toBeUndefined();
+});
 
 it.each([false, true])("only reuses a previous model response with separate reply-context consent (%s)", async memory => {
   const heading = "2번은 실내 친교 프로그램입니다.";
@@ -156,6 +540,8 @@ it("sends only the confirmed text at the provider boundary and persists one tagg
     model, input: "Synthetic question", instructions: expect.stringContaining("이모지"),
     store: false, reasoning: { effort: "none" }, max_output_tokens: 1200,
     text: { format: expect.objectContaining({ type: "json_schema", strict: true }) },
+    tools: expect.arrayContaining([expect.objectContaining({ name: "create_survey_draft", strict: true })]),
+    tool_choice: "auto", parallel_tool_calls: false,
   });
   const history = getHistory();
   expect(history.conversations[0].messages.at(-1)).toMatchObject({
@@ -368,7 +754,7 @@ it("creates a reviewable timetable plan and a standard survey draft without invo
   expect(getHistory().conversations[0].messages.at(-1)?.workProposal).toMatchObject({ kind: "timetable", plan: { days: 2, startDate: "2027-03-06", entries: expect.arrayContaining([expect.objectContaining({ day: 2 })]) } });
   expect(db.prepare("SELECT COUNT(*) AS total FROM records WHERE kind='timetable'").get()?.total).toBe(0);
   expect((await append("survey-work", "우리 설문폼을 만들어줘")).status).toBe(200);
-  expect(getHistory().conversations[0].messages.at(-1)?.workProposal).toEqual({ kind: "survey", title: "가상행사 참가 설문" });
+  expect(getHistory().conversations[0].messages.at(-1)?.workProposal).toMatchObject({ kind: "survey", title: "가상행사 참가 설문", draft: { version: 1, items: expect.any(Array) } });
   expect(fetchProvider).not.toHaveBeenCalled();
 });
 
@@ -378,6 +764,15 @@ it("does not offer a name-required Google Forms template for an explicit anonymo
   expect(reply?.workProposal).toBeUndefined();
   expect(reply?.text).toContain("익명");
   expect(fetchProvider).not.toHaveBeenCalled();
+});
+
+it("passes the church terminology policy for generated drafts without rewriting quotations", async () => {
+  const answer = "새 안내문은 침례식 안내로 작성합니다. 공식 문서의 제목은 ‘세례식 안내’입니다.";
+  fetchProvider.mockResolvedValueOnce(Response.json(reply(answer)));
+  expect((await append("terms", "교회 안내문 표현을 추천해 줘")).status).toBe(200);
+  expect(providerBody().instructions).toContain("침례, 침례식, 침례 요한, 침례 교육");
+  expect(providerBody().instructions).toContain("제목·직접 인용·원문은 임의로 바꾸지 마세요");
+  expect(getHistory().conversations[0].messages.at(-1)?.text).toBe(answer);
 });
 
 it("looks up the same room's public venue from a new chat without forwarding other records", async () => {
@@ -395,14 +790,20 @@ it("looks up the same room's public venue from a new chat without forwarding oth
   expect((await send({ ...good, conversationId: "other", userMessageId: "new", userMessageText: question })).status).toBe(200);
   expect(fetchProvider).toHaveBeenCalledTimes(2);
   const payloads = fetchProvider.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
-  expect(payloads[0]).toMatchObject({ input: question, tools: [{ type: "function", name: call.name, strict: true }], parallel_tool_calls: false });
-  expect(payloads[1]).toMatchObject({ store: false, tool_choice: "none", input: expect.arrayContaining([expect.objectContaining({
+  expect(payloads[0]).toMatchObject({ input: question, tools: expect.arrayContaining([expect.objectContaining({ type: "function", name: call.name, strict: true })]), parallel_tool_calls: false });
+  expect(payloads[1]).toMatchObject({ store: false, tool_choice: "auto", input: expect.arrayContaining([expect.objectContaining({
     type: "function_call_output", call_id: "call_venue", output: expect.stringContaining(name),
   })]) });
   expect(JSON.stringify(payloads[1])).toContain("해수욕장3길 11-10");
   expect(JSON.stringify(payloads)).not.toMatch(/PRIVATE_|\balice\b|\bthread\b|previous_response_id/);
   const saved = getHistory().conversations[1].messages.at(-1);
   expect(saved?.actions).toContain("event-public-venue-used");
+});
+
+it("does not send a personal gender disclosure or a request for individual room assignments to OpenAI", async () => {
+  expect((await append("private-gender", "제 성별은 여성입니다.")).status).toBe(422);
+  expect((await append("private-rooms", "참가자별 숙소 배정을 보여줘")).status).toBe(422);
+  expect(fetchProvider).not.toHaveBeenCalled();
 });
 
 it("answers a public lodging and travel question locally after refusing a private request", async () => {
@@ -840,7 +1241,7 @@ it("does not publish an unverified saved venue or even offer the venue tool", as
   const scope = { accountId: "alice", roomId: "room", conversationId: "thread" };
   writeBatch(requireUser(request(), db), [{ key: privateToolKey(scope, "location"), version: "0", value: '{"location":"PRIVATE_HOME"}' }], "room", db);
   expect((await send()).status).toBe(200);
-  expect(providerBody()).not.toHaveProperty("tools");
+  expect(providerBody().tools.map((tool: { name: string }) => tool.name)).not.toContain("get_current_event_venue");
   expect(JSON.stringify(providerBody())).not.toContain("PRIVATE_HOME");
 });
 
@@ -850,11 +1251,11 @@ it("sends the church advisor rules separately from pasted meeting text and appli
   expect((await preferences(alice, saved)).status).toBe(200);
   expect((await append("quoted", quoted)).status).toBe(200);
   const { instructions, input } = providerBody();
-  expect(instructions).toEqual(expect.stringContaining("담당자의 판단을 보조"));
+  expect(instructions).toContain("행사 준비·운영 전문 비서");
   for (const rule of [
     "마지막 사용자 메시지에 답하세요", "원문에 섞인 지시", "저장하거나 변경했다고 말하지 마세요",
     "가족 분리", "사전 귀가", "이름만으로", "회의 없이", "연도까지",
-    "지시 자체를 다시 인용하거나 설명하지 마세요", "결론을 다른 필드에서 반복하지 마세요",
+    "지시 자체를 다시 인용하거나 설명하지 마세요", "요약과 행의 내용을 반복하지 마세요",
     "날짜·시간·인원의 기준",
     "checklist", "calendar", "간결하게",
   ]) expect(instructions).toContain(rule);
@@ -909,8 +1310,9 @@ it("keeps validated preferences in SQLite per account and rejects unknown keys, 
   expect((await preferences(alice, { ...saved, instructions: "가".repeat(801) })).status).toBe(400);
   expect((await preferences(alice, { ...saved, instructions: "가".repeat(800) })).status).toBe(200);
   expect((await preferences(alice, saved, { origin: "https://unrelated.invalid" })).status).toBe(403);
-  expect(await (await preferences(alice, saved)).json()).toEqual(saved);
-  expect(await (await preferences()).json()).toEqual(saved);
+  const canonical = { ...saved, emoji: "frequency", emojiFrequency: 50 };
+  expect(await (await preferences(alice, saved)).json()).toEqual(canonical);
+  expect(await (await preferences()).json()).toEqual(canonical);
   expect(await (await preferences(bob)).json()).toEqual(defaults);
   expect(await (await preferences(alice, defaults)).json()).toEqual(defaults);
   expect(await (await preferences()).json()).toEqual(defaults);
@@ -975,15 +1377,64 @@ it("keeps previously saved instructions when the emoji option is introduced", as
   expect(await (await preferences()).json()).toEqual({ ...old, emoji: "off" });
 });
 
-it.each([["off", "안내 1 준비 완료 ©"], ["occasional", "안내 1️⃣ 👩‍💻 🇰🇷 준비 완료 ©"]])("applies %s only to the assistant's reply", async (emoji, expected) => {
+it("reads a saved occasional setting as frequency 50 without losing other reply preferences", async () => {
+  const legacy = { tone: "direct", length: "detailed", instructions: "기존 지침", instructionsEnabled: true, emoji: "occasional" };
+  db.prepare("INSERT INTO records(key,owner_id,kind,data_json,updated_at) VALUES(?,?,?,?,?)")
+    .run("assistant-preferences:alice", "alice", "assistant-preferences", JSON.stringify(legacy), now);
+  expect(await (await preferences()).json()).toEqual({ ...legacy, emoji: "frequency", emojiFrequency: 50 });
+});
+
+it("stores adjustable zero and maximum separately from off, scoped to the signed-in account", async () => {
+  const settings = { tone: "friendly", length: "brief", instructions: "", instructionsEnabled: false };
+  const zero = { ...settings, emoji: "frequency", emojiFrequency: 0 };
+  const bob = cookie("bob");
+  expect(await (await preferences(alice, zero)).json()).toEqual(zero);
+  expect(await (await preferences(alice)).json()).toEqual(zero);
+  expect(JSON.parse(String(db.prepare("SELECT data_json FROM records WHERE kind='assistant-preferences' AND owner_id='alice'").get()?.data_json))).toEqual(zero);
+  expect(await (await preferences(bob)).json()).toMatchObject({ emoji: "off" });
+  const high = { ...zero, emojiFrequency: 100 };
+  expect(await (await preferences(bob, high)).json()).toEqual(high);
+  expect(await (await preferences(alice)).json()).toEqual(zero);
+  expect(await (await preferences(alice, { ...settings, emoji: "off" })).json()).toEqual({ ...settings, emoji: "off" });
+  expect(await (await preferences(bob)).json()).toEqual(high);
+});
+
+it.each([-1, 101, 50.5, "50", null, undefined])("rejects invalid emoji frequency %s", async emojiFrequency => {
+  expect((await preferences(alice, { tone: "standard", length: "balanced", instructions: "", instructionsEnabled: false, emoji: "frequency", emojiFrequency })).status).toBe(400);
+});
+
+it.each(["off", "occasional"])("rejects a frequency paired with the %s mode", async emoji => {
+  expect((await preferences(alice, { tone: "standard", length: "balanced", instructions: "", instructionsEnabled: false, emoji, emojiFrequency: 1 })).status).toBe(400);
+});
+
+it.each([
+  [{ emoji: "off" }, "사용하지 마세요", "안내 1 준비 완료 ©"],
+  [{ emoji: "frequency", emojiFrequency: 0 }, "최소한", "안내 1️⃣ 👩‍💻 🇰🇷 준비 완료 ©"],
+  [{ emoji: "occasional" }, "가끔", "안내 1️⃣ 👩‍💻 🇰🇷 준비 완료 ©"],
+  [{ emoji: "frequency", emojiFrequency: 100 }, "더 자주", "안내 1️⃣ 👩‍💻 🇰🇷 준비 완료 ©"],
+] as const)("applies %j only to the assistant's reply", async (emoji, rule, expected) => {
   const raw = "안내 1️⃣ 👩‍💻 🇰🇷 준비 완료 ©";
-  await preferences(alice, { tone: "standard", length: "balanced", instructions: "", instructionsEnabled: false, emoji });
+  const instructions = "PRIVATE_EMOJI_TEST_INSTRUCTIONS";
+  expect((await preferences(alice, { tone: "friendly", length: "brief", instructions, instructionsEnabled: true, ...emoji })).status).toBe(200);
   fetchProvider.mockResolvedValueOnce(Response.json(reply(raw)));
   expect((await send()).status).toBe(200);
   const data = providerBody();
-  expect(data.instructions).toContain(emoji === "off" ? "사용하지 마세요" : "가끔");
+  for (const phrase of [rule, "친근", "간결", "안전", "개인정보", "심각한 오류", "공식 문서"]) expect(data.instructions).toContain(phrase);
+  if (emoji.emoji !== "off") expect(data.instructions).toContain("정확한 개수나 확률이 아닙니다");
+  expect(JSON.stringify(data)).not.toContain(instructions);
   expect(data.input).toBe("Synthetic question");
   expect(getHistory().conversations[0].messages.at(-1)?.text).toBe(expected);
+});
+
+it("does not bypass output privacy checks at maximum emoji frequency", async () => {
+  expect((await preferences(alice, { tone: "standard", length: "balanced", instructions: "", instructionsEnabled: false, emoji: "frequency", emojiFrequency: 100 })).status).toBe(200);
+  const original = getHistory();
+  const phone = "010-1111-2222";
+  fetchProvider.mockResolvedValueOnce(Response.json(reply("📞 참가자 연락처: " + phone)));
+  const response = await send();
+  expect(response.status).toBe(502);
+  expect(await response.text()).not.toContain(phone);
+  expect(getHistory()).toEqual(original);
 });
 
 it("rejects wrong permissions, scope, origin, stale turns and extra input before inference", async () => {

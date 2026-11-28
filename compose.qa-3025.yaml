@@ -1,0 +1,35 @@
+name: nowchatbot-eval-3025
+services:
+  app:
+    container_name: nowchatbot-eval-3025
+    image: ${CHURCH_QA_IMAGE:?Use scripts/run-qa-3025.mjs}
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3025:3000"
+    environment:
+      CHURCH_QA_EVAL: "1"
+      CHURCH_BUILD_SHA: ${CHURCH_QA_SHA:?An exact build commit is required}
+      CHURCH_DATA_DIR: /data
+      APP_BASE_URL: http://127.0.0.1:3025
+      AI_PROVIDER: ${AI_PROVIDER:?Provider configuration is required}
+      OPENAI_MODEL: ${OPENAI_MODEL:?Model configuration is required}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?API configuration is required}
+    volumes:
+      - state:/data
+    cpus: 1.0
+    mem_limit: 768m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/auth/session').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+volumes:
+  state:
+    external: true
+    name: nowchatbot_eval_3025_state

@@ -26,12 +26,45 @@ export const isPreparationChat = (value: string) => value.trim() === preparation
 export function isPreparationStatusChat(value: string) {
   const question = value.normalize("NFKC").trim();
   if (question.length > 350 || /[\r\n]/.test(question)) return false;
+  // Mixed advice requests need the model's planning tools, not a status-only response.
+  if (/뭐(?:부터|를\s*먼저)|무엇을?\s*(?:부터|먼저)|우선순위|준비\s*순서|병행|선행\s*작업/.test(question)) return false;
   if (!/(알려|보여|확인|요약|정리|어디까지|어떤\s*상태|어떻게\s*됐|됐어|되어\s*있)/.test(question)) return false;
   if (/프롬프트|구현\s*방법|계산\s*(?:법|방식|방법|기준)|설계|사용법/.test(question)) return false;
   if (/가상의?\s*(?:행사|모임)|가정해|예시로/.test(question) && !/저장된|우리\s*행사방/.test(question)) return false;
   return /진행도|준비도|준비\s*(?:현황|상황|상태)|진행\s*(?:현황|상황|상태)|(?:준비|진행).{0,12}어디까지/.test(question)
     || /어디까지\s*(?:준비|진행)|(?:준비|진행).{0,20}(?:안\s*되었|안\s*됐)/.test(question)
     || /(?:웹사이트|사이트|행사방)(?:의)?\s*(?:저장된\s*)?상태/.test(question);
+}
+
+const statusScope = String.raw`(?:(?:현재|지금(?:까지)?|이번|우리|행사(?:방)?(?:는|의)?|저장된|진행된)\s*)*`;
+const statusSubject = String.raw`(?:준비\s*(?:현황|상황|상태|도)|진행\s*(?:현황|상황|상태|도)|(?:웹사이트|사이트|행사방)(?:의)?\s*(?:저장된\s*)?상태)`;
+const statusCommand = String.raw`(?:(?:좀|한번|한\s*번)\s*)?(?:알려|보여|확인(?:해)?|정리(?:해)?|요약(?:해)?)(?:\s*(?:줘(?:요)?|주(?:세요|십시오|실래요)|줄\s*수\s*(?:있어|없어|있나요)|부탁(?:합니다|해요)?))?`;
+const localStatusRead = new RegExp(String.raw`^${statusScope}${statusSubject}(?:을|를|은|는|에\s*대해(?:서)?)?\s*(?:(?:너가|네가)\s*보고\s*)?(?:${statusCommand})?$`);
+const localStatusProgress = new RegExp(String.raw`^${statusScope}(?:준비(?:가|는)?\s*(?:지금\s*)?)?어디까지(?:\s*준비(?:가|는)?)?\s*(?:됐|되었)(?:어(?:요)?|나요|습니까|고\s*어디(?:가|는)\s*준비(?:가|는)?\s*안\s*(?:됐|되었)어(?:요)?)$`);
+const checklistOutput = new RegExp(String.raw`^(?:체크\s*리스트|점검표)(?:에|로)\s*(?:${statusCommand}|(?:나타내|추가해|만들어|작성해|넣어|반영해)\s*(?:줘(?:요)?|주세요))$`);
+const factualBackground = /^(?:내가|제가|우리가|저희가)\s+이미\s+[^!?]{1,100}\s*(?:지정|등록|설정|저장|확정)해\s*(?:놨|뒀|두었|놓았)(?:어(?:요)?|거든(?:요)?)$/;
+
+// A local route must account for the complete request, not just recognize its subject.
+// Outside the supported grammar, keep the whole turn for an explicitly authorized analysis.
+export function preparationStatusRoute(value: string): "read" | "checklist" | "confirm-analysis" | null {
+  const possibleStatus = isPreparationStatusChat(value);
+  const parts = value.normalize("NFKC").trim().split(/[.!?。？！]+|\r?\n/).map(part => part.trim()).filter(Boolean);
+  const [first, second] = parts;
+  if (first && (localStatusRead.test(first) || localStatusProgress.test(first))) {
+    if (parts.length === 1) return "read";
+    if (parts.length === 2 && checklistOutput.test(second)) return "checklist";
+    if (parts.length === 2 && factualBackground.test(second) && !/(?:줘|주세요|부탁|해\s*주|해\s*봐)/.test(second)) return "read";
+    return "confirm-analysis";
+  }
+  if (first && parts.length === 1) {
+    const output = first.search(/(?:체크\s*리스트|점검표)(?:에|로)/);
+    if (output > 0 && localStatusRead.test(first.slice(0, output).trim()) && checklistOutput.test(first.slice(output))) return "checklist";
+  }
+  return possibleStatus ? "confirm-analysis" : null;
+}
+
+export function isStandaloneHeadcountRead(value: string) {
+  return /^(?:(?:우리(?:\s*행사)?|현재|지금|실제|등록된|확정된)\s*)*(?:(?:(?:행사\s*)?(?:참가자|참석자|참가\s*인원|참석\s*인원|총\s*인원)(?:은|는|이|가|을|를)?\s*)?(?:총\s*)?몇\s*명(?:이)?\s*(?:[이가]?요|(?:가는|오는|참가하는|참석하는)\s*거야|인가요|이야)?|(?:총\s*인원|(?:참가|참석)\s*인원)(?:수)?(?:을|를|이|은)?\s*(?:얼마(?:야|인가요)?|(?:알려|확인해|보여)\s*(?:줘(?:요)?|주세요)))\s*[.!?]*$/.test(value.normalize("NFKC").trim());
 }
 
 export function chatProposalCandidates(messages: readonly ChatMessage[]): ProposalDraft[] {

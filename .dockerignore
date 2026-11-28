@@ -9,6 +9,7 @@
 !scripts/transport_solver.py
 !scripts/bootstrap-admin.mjs
 !scripts/backup-server.mjs
+!scripts/seed-qa-3025.mjs
 !instrumentation.ts
 !next-env.d.ts
 !next.config.mjs

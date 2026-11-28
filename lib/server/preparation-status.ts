@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { AdvisorPresentation } from "../chat-advisor";
 import { normalizeCalendarStatus } from "../calendar-status";
-import { readConversationPlaces, verifiedPublicPlace } from "../conversation-places";
+import { verifiedPublicPlace } from "../conversation-places";
 import type { ConversationScope, PrivateToolKind } from "../conversation-scope";
 import { initialLodgingPlan, rosterFingerprint, summarizeLodging } from "../lodging-plan";
 import { validDate } from "../room-timing";
@@ -12,6 +12,7 @@ import type { Actor } from "./auth";
 import { canonicalWorkspaceTool, inheritWorkspaceRecords, requireOwnedConversation } from "./conversation-scope";
 import { ApiError } from "./http";
 import { object, validateRecord } from "./record-schema";
+import { readWorkspacePrimaryPlace } from "./workspace-primary-place";
 
 type RecordRead<T> = { status: "saved"; value: T } | { status: "absent" | "unreadable" };
 const unreadable = "기록을 읽지 못함";
@@ -39,16 +40,16 @@ export function loadPreparationStatus(db: DatabaseSync, actor: Actor, scope: Con
 
   const date = typeof data.date === "string" && validDate(data.date) ? data.date : "";
   const end = typeof data.endDate === "string" && validDate(data.endDate) && data.endDate !== date ? data.endDate : "";
-  const places = read(onWorkspace("location"), raw => readConversationPlaces(JSON.parse(raw)));
+  const primary = readWorkspacePrimaryPlace(db, scope);
   const timetable = read(onWorkspace("timetable"), readTimetable);
   const calendar = actor.permissions.includes("viewCalendar") ? read(onRoom("events"), raw => savedItems<CalendarEvent>("events", raw)) : null;
   const sharedCount = calendar?.status === "saved" ? calendar.value.filter(event => normalizeCalendarStatus(event.status) === "confirmed").length : 0;
-  const place = places.status === "saved" ? places.value[0] : "";
+  const place = primary.state === "saved" ? primary.name : "";
   const timelineDetail = timetable.status === "saved" && timetable.value.entries.length ? `개인 타임테이블 ${timetable.value.entries.length}개`
     : timetable.status === "unreadable" ? `타임테이블 ${unreadable}` : "";
   const schedule = [date ? `행사 기간 ${date}${end ? ` ~ ${end}` : ""}` : "행사 기간 미정",
     calendar?.status === "unreadable" ? `공동 일정 ${unreadable}` : sharedCount ? `공동 일정 확정 ${sharedCount}건` : "",
-    timelineDetail, place ? `장소 ${verifiedPublicPlace(place)?.name ?? "등록됨"}` : places.status === "unreadable" ? `장소 ${unreadable}` : "장소 미등록"];
+    timelineDetail, place ? `장소 ${verifiedPublicPlace(place)?.name ?? "등록됨"}` : primary.state === "unreadable" ? `장소 ${unreadable}` : "등록된 장소 기록 없음"];
 
   const canView = actor.permissions.includes("viewChecklist");
   const transport = canView ? read(onWorkspace("transport"), parseTransportSnapshot) : null;
@@ -56,12 +57,13 @@ export function loadPreparationStatus(db: DatabaseSync, actor: Actor, scope: Con
   const people = real?.input.people ?? [];
   const rosterConfirmed = !!people.length && real?.rosterConfirmation === rosterFingerprint(people);
   const transportNote = !transport ? "조회 권한 없음" : transport.status === "unreadable" ? unreadable : "";
-  const roster = transportNote || (people.length ? `${people.length}명 등록 · 명단 ${rosterConfirmed ? "확정" : "미확정"}` : "등록된 참가자 없음");
+  const roster = transportNote || (!real ? "실제 참가 명단 미확인" : people.length
+    ? `${people.length}명 등록 · 명단 ${rosterConfirmed ? "확정" : "미확정"}` : "저장된 명단 0명 · 최종 인원은 미확정");
   const lodging = real && summarizeLodging(people, real.lodgingPlan ?? initialLodgingPlan(people));
   const vehicles = real?.input.vehicles.length ?? 0;
   const vehicleState = real?.approved ? "배정 확정"
     : real?.result ? real.result.revision === real.input.revision ? "배정 검토 중" : "재계산 필요" : "배정 미확정";
-  const vehicle = vehicles ? `차량 ${vehicles}대 · ${vehicleState}` : "차량 미등록";
+  const vehicle = !real ? "차량 기록 미확인" : vehicles ? `차량 ${vehicles}대 · ${vehicleState}` : "저장된 차량 0대";
   const lodgingDetails = lodging?.active.length
     ? `숙소 ${lodging.active.length}실 · 배정 ${lodging.assigned}/${people.length}명 · 호수 지정 ${lodging.numbered}/${lodging.active.length}실`
     : "숙소 배정 기록 없음";
@@ -69,7 +71,8 @@ export function loadPreparationStatus(db: DatabaseSync, actor: Actor, scope: Con
   const items = checklist?.status === "saved" ? checklist.value : [];
   const done = items.filter(item => item.status === "done").length;
   const checklistDetail = !checklist ? "조회 권한 없음" : checklist.status === "unreadable" ? unreadable
-    : items.length ? `전체 ${items.length}개 중 ${done}개 완료 · ${items.length - done}개 남음. 전체 행사 완료율과는 별개입니다.` : "등록된 준비 항목 없음";
+    : checklist.status === "absent" ? "체크리스트 기록 없음 · 준비 여부 미확인"
+      : items.length ? `전체 ${items.length}개 중 ${done}개 완료 · ${items.length - done}개 남음. 전체 행사 완료율과는 별개입니다.` : "저장된 준비 항목 0개";
   const next = !date ? "행사 기간을 먼저 확인해 주세요."
     : people.length && !rosterConfirmed ? "등록된 참가자 명단을 먼저 확정해 주세요."
     : vehicles && !real?.approved ? "차량 배정안을 검토해 주세요."

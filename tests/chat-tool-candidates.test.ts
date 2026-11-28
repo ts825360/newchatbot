@@ -1,7 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { buildChatChecklist, chatProposalCandidates, isPreparationStatusChat, mergeChatRoster, parseChatRoster } from "@/lib/chat-tool-candidates";
+import { buildChatChecklist, chatProposalCandidates, isPreparationStatusChat, isStandaloneHeadcountRead, mergeChatRoster, parseChatRoster, preparationStatusRoute } from "@/lib/chat-tool-candidates";
 import { createTransportDraft } from "@/lib/transport";
 
+it.each([
+  ["준비는 지금 어디까지 됐어?", "read"],
+  ["현재 준비 현황 확인 부탁", "read"],
+  ["준비 현황을 체크리스트로 정리해줘", "checklist"],
+  ["준비 현황을 알려줘. 참가 신청 양식 초안과 문항 선택 근거도.", "confirm-analysis"],
+  ["준비 상황 확인\n그리고 참석 조사 양식과 문항 구성 이유", "confirm-analysis"],
+  ["준비 현황 요약 및 다음 달 재정 검토 초안 부탁", "confirm-analysis"],
+  ["준비 상황을 봤을 때 무엇을 먼저 하면 좋을까?", null],
+] as const)("classifies the complete preparation request: %s", (request, route) => {
+  expect(preparationStatusRoute(request)).toBe(route);
+});
+
+it("limits the count shortcut to a standalone count request", () => {
+  expect(isStandaloneHeadcountRead("우리 총 몇명이 가는거야?")).toBe(true);
+  expect(isStandaloneHeadcountRead("우리 총 몇명이 가는거야? 참가 신청 양식과 선택 이유도.")).toBe(false);
+});
 const scope = { accountId: "one", roomId: "room", conversationId: "talk" };
 
 describe("chat tool candidates", () => {

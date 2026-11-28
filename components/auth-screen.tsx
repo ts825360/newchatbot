@@ -13,7 +13,7 @@ import { AuthReference } from "./login-reference";
 type AuthMode = "signup" | "login";
 const emptySignup: SignupInput = { inviteCode: "", name: "", username: "", password: "", confirmation: "" };
 
-export function AuthScreen({ mode }: { mode: AuthMode }) {
+export function AuthScreen({ mode, qaCommit }: { mode: AuthMode; qaCommit?: string }) {
   const router = useRouter();
   usePrototypeTheme();
   const [values, setValues] = useState<SignupInput>(() => ({ ...emptySignup, username: mode === "login" && !isBackendConnected() ? "admin" : "" }));
@@ -162,6 +162,7 @@ export function AuthScreen({ mode }: { mode: AuthMode }) {
       </div>
     </section>
     {!isBackendConnected() && <p className="auth-demo-warning">프로토타입 · 실제 비밀번호를 사용하지 마세요.</p>}
+    {qaCommit && <p className="auth-demo-warning">테스트 서버 · <code className="break-all">{qaCommit}</code></p>}
   </AuthReference>;
 }
 

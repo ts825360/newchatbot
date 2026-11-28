@@ -26,7 +26,7 @@ type InviteRow = {
   created_at: string; used_by: string | null; used_at: string | null; revoked: number;
 };
 
-const COOKIE = "church_session";
+const sessionCookieName = () => process.env.CHURCH_QA_EVAL === "1" ? "church_qa_session" : "church_session";
 const SESSION_MS = 12 * 60 * 60 * 1000;
 const RATE_MS = 60_000;
 const INVALID_LOGIN = "아이디 또는 비밀번호를 확인해 주세요.";
@@ -71,13 +71,14 @@ function actorFor(row: UserRow): Actor {
     permissions, accessExpiresAt: row.access_expires_at, sessionVersion: row.session_version };
 }
 function cookieToken(request: Request): string | null {
-  const values = (request.headers.get("cookie") ?? "").split(";").map(p => p.trim()).filter(p => p.startsWith(`${COOKIE}=`));
+  const name = sessionCookieName();
+  const values = (request.headers.get("cookie") ?? "").split(";").map(p => p.trim()).filter(p => p.startsWith(`${name}=`));
   if (values.length !== 1) return null;
-  const token = values[0].slice(COOKIE.length + 1);
+  const token = values[0].slice(name.length + 1);
   return /^[A-Za-z0-9_-]{43}$/.test(token) ? token : null;
 }
 function sessionCookie(token: string, expiresAt: number): string {
-  return `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.max(0, Math.floor((expiresAt - Date.now()) / 1000))}; Expires=${new Date(expiresAt).toUTCString()}${process.env.NODE_ENV === "production" ? "; Secure" : ""}`;
+  return `${sessionCookieName()}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.max(0, Math.floor((expiresAt - Date.now()) / 1000))}; Expires=${new Date(expiresAt).toUTCString()}${process.env.NODE_ENV === "production" ? "; Secure" : ""}`;
 }
 
 // Optional database arguments are for isolated callers/tests; request validation stays synchronous.
@@ -382,7 +383,12 @@ export async function authGet(request: Request, action: string, db: DatabaseSync
         return response;
       }
     }
-    if (action === "account") return json({ username: requireUser(request, db).username });
+    if (action === "account") {
+      const actor = requireUser(request, db);
+      const expectedAccount = request.headers.get("x-account-id");
+      if (expectedAccount !== null && expectedAccount !== actor.id) throw new ApiError(409, "접속 계정이 변경되었습니다. 다시 확인해 주세요.");
+      return json({ username: actor.username });
+    }
     if (action === "management" || action === "owner") return overview(request, db, action === "owner");
     throw new ApiError(404, "Auth action not found.");
   } catch (error) { return errorResponse(error); }

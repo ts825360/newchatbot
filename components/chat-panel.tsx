@@ -4,7 +4,8 @@ import { internalChatAction, replyPrivacyNotice } from "@/lib/assistant-privacy"
 
 import { CalendarDays, CalendarPlus, ChevronDown, ClipboardCheck, Copy, Ellipsis, ExternalLink, ListPlus, LoaderCircle, LockKeyhole, MapPin, Paperclip, Pencil, RefreshCw, Reply, Send, UserRound, UsersRound, Utensils, X } from "lucide-react";
 import { chatProposalCandidates, type ChatRosterSource } from "@/lib/chat-tool-candidates";
-import { isAdvisorPresentation } from "@/lib/chat-advisor";
+import { isAdvisorPresentation, type AdvisorPresentation } from "@/lib/chat-advisor";
+import { chatWorkResultText, isChatWorkResult, toolWorkflowLimited, toolWorkflowLimitedText, verifiedSurveyStatus } from "@/lib/chat-work-result";
 import { diningMapUrl, isDiningRecommendations, nearbyDirectionsUrl } from "@/lib/chat-dining";
 import { venueDirectionsUrl } from "@/lib/chat-venue-route";
 import { venueHistoryReplyAction } from "@/lib/retreat-venue-history";
@@ -16,6 +17,8 @@ import type { Conversation } from "@/lib/conversation-store";
 import type { ChatMessage, ChatMessageReference } from "@/lib/types";
 import { WorkspaceBrandMark } from "./workspace-brand-mark";
 import { BlankGoogleFormLink } from "./google-forms-sharing";
+import { chatCopyText } from "@/lib/chat-copy";
+import { surveyDraftRationale } from "@/lib/chat-survey-draft";
 
 type TurnActions = {
   onReviewProposals?: (replyId?: string) => void;
@@ -26,6 +29,7 @@ type TurnActions = {
   onSaveNearbyPlace?: (name: string) => Promise<"added" | "already-saved">;
   retreatVenueScope?: ConversationScope;
   renderWorkProposal?: (message: ChatMessage) => ReactNode;
+  renderPreparationEvidence?: (message: ChatMessage) => ReactNode;
 };
 
 type ComposerProps = {
@@ -35,11 +39,16 @@ type ComposerProps = {
   externalAIApproved?: boolean; privacyNotice?: ReactNode;
   onOpenDocuments: () => void;
   onImportRoster?: (source: ChatRosterSource) => void;
+  focusRequest?: number;
 };
 
 type DraftReference = { kind: ChatMessageReference["kind"]; source: ChatMessage; text: string; conversationId: string; count: number };
+const messagePreview = (message: ChatMessage) => {
+  const status = verifiedSurveyStatus(message);
+  return status ? chatWorkResultText(status) : message.text;
+};
 
-export function ChatPanel({ conversation, visible = true, onDraftChange, onSendMessage, replyStartedAt, onRetryReply, externalAIApproved, privacyNotice, onNewConversation, onOpenDocuments, shortcuts, progress, ...actions }:
+export function ChatPanel({ conversation, visible = true, onDraftChange, onSendMessage, replyStartedAt, onRetryReply, externalAIApproved, privacyNotice, onNewConversation, onOpenDocuments, focusRequest, shortcuts, progress, ...actions }:
   ComposerProps & TurnActions & { visible?: boolean; onNewConversation: () => void; shortcuts?: ReactNode; progress?: ReactNode }) {
   const scroll = useRef<HTMLDivElement>(null);
   const lastScrolled = useRef<{ id?: string; count?: number; pending?: boolean }>({});
@@ -58,12 +67,12 @@ export function ChatPanel({ conversation, visible = true, onDraftChange, onSendM
   return <section className="workspace-chat" aria-label="개인 대화">
     {(showHeading || progress) && <header className={`workspace-chat-heading${showHeading ? "" : " is-untitled"}`}><div className="workspace-reading-width">
       {showHeading && <h2>{conversation?.title ?? "대화 선택"}</h2>}
-      <div className="workspace-chat-heading-actions">{progress}{!!count && <BlankGoogleFormLink className="workspace-icon-button" iconOnly />}{showHeading && <span><LockKeyhole size={13} aria-hidden="true" />개인 대화</span>}</div>
+      <div className="workspace-chat-heading-actions">{progress}{!!count && <BlankGoogleFormLink className="workspace-icon-button" iconOnly />}</div>
     </div></header>}
     <div className="workspace-messages" ref={scroll} role="log" aria-label="대화 내용" aria-live="polite">
       {conversation?.messages.length ? <div className="workspace-message-list">{conversation.messages.map((message, index) => (
         <MessageTurn key={message.id} message={message} previous={conversation.messages[index - 1]} source={message.reference && byId.get(message.reference.messageId)} server={server} actions={actions}
-          busy={replyStartedAt != null} onReference={(kind, source) => setReference({ kind, source, text: source.text, conversationId: conversation.id, count: conversation.messages.length })} />
+          busy={replyStartedAt != null} onReference={(kind, source) => setReference({ kind, source, text: messagePreview(source), conversationId: conversation.id, count: conversation.messages.length })} />
       ))}{pending && <div className="workspace-message from-assistant">
         <span className="workspace-message-avatar" aria-hidden="true"><WorkspaceBrandMark size={19} /></span>
         <ReplyActivity key={replyStartedAt} startedAt={replyStartedAt} />
@@ -72,7 +81,7 @@ export function ChatPanel({ conversation, visible = true, onDraftChange, onSendM
         {conversation ? shortcuts : <button type="button" className="workspace-start-button" onClick={onNewConversation}>새 대화 만들기</button>}
       </div>}
     </div>
-    <Composer conversation={conversation} reference={activeReference} onClearReference={() => setReference(null)} onEditReference={text => setReference(current => current && { ...current, text })} onDraftChange={onDraftChange} onSendMessage={onSendMessage} replyStartedAt={replyStartedAt} onRetryReply={onRetryReply} externalAIApproved={externalAIApproved} privacyNotice={privacyNotice} onOpenDocuments={onOpenDocuments} onImportRoster={actions.onImportRoster} server={server} />
+    <Composer conversation={conversation} reference={activeReference} onClearReference={() => setReference(null)} onEditReference={text => setReference(current => current && { ...current, text })} onDraftChange={onDraftChange} onSendMessage={onSendMessage} replyStartedAt={replyStartedAt} onRetryReply={onRetryReply} externalAIApproved={externalAIApproved} privacyNotice={privacyNotice} onOpenDocuments={onOpenDocuments} onImportRoster={actions.onImportRoster} focusRequest={focusRequest} server={server} />
   </section>;
 }
 
@@ -80,7 +89,7 @@ function MessageTurn({ message, previous, source, server, actions, busy, onRefer
   const { onReviewProposals, retreatVenueScope } = actions;
   const assistant = message.sender === "assistant";
   const count = server && assistant && onReviewProposals ? chatProposalCandidates(previous ? [previous, message] : [message]).length : 0;
-  const review = assistant && onReviewProposals && (!server || count > 0)
+  const review = assistant && onReviewProposals && (count > 0 || !server && message.advisor?.kind !== "list")
     ? <button type="button" className="workspace-review-link" aria-controls="workspace-tools" onClick={() => onReviewProposals(server ? message.id : undefined)}><ClipboardCheck size={15} aria-hidden="true" />{server ? `제안 검토 ${count}건` : "샘플 제안 검토"}</button>
     : null;
   return <article className={`workspace-message ${assistant ? "from-assistant" : "from-user"}`}>
@@ -91,20 +100,50 @@ function MessageTurn({ message, previous, source, server, actions, busy, onRefer
         {message.actions?.includes(internalChatAction) && <span className="workspace-sample-label">내부 기록</span>}
         <MessageActions message={message} actions={actions} busy={busy} onReference={onReference} />
       </div>
-      {source && <div className="workspace-message-quote"><strong>{message.reference?.kind === "edit" ? "수정본" : `${source.sender === "assistant" ? "행사비서" : "내 메시지"}에 답장`}</strong><span>{source.text}</span></div>}
+      {source && <div className="workspace-message-quote"><strong>{message.reference?.kind === "edit" ? "수정본" : `${source.sender === "assistant" ? "행사비서" : "내 메시지"}에 답장`}</strong><span>{messagePreview(source)}</span></div>}
       {assistant && message.replyElapsedMs != null && <p className="workspace-reply-elapsed workspace-reply-completed">
         {message.replyElapsedMs < 1000 ? "1초 미만" : `${Math.floor(message.replyElapsedMs / 1000)}초`} 소요
       </p>}
-      {assistant && message.workProposal && actions.renderWorkProposal ? <div className="chat-work-answer">
+      {assistant && isChatWorkResult(message.workResult) && <p className="workspace-verified-result"><strong>서버 확인</strong> {chatWorkResultText(message.workResult)}</p>}
+      {assistant && message.actions?.includes(toolWorkflowLimited) && <p className="workspace-verified-result">{toolWorkflowLimitedText}</p>}
+      {assistant && verifiedSurveyStatus(message) ? null : assistant && message.workProposal && actions.renderWorkProposal ? <div className="chat-work-answer">
         <p className="workspace-message-text">{message.text}</p>
-        {message.advisor?.rows.length ? <dl className="workspace-plan-rows">{message.advisor.rows.map(row => <div key={row.label}><dt>{row.label}</dt><dd>{row.detail}</dd></div>)}</dl> : null}
+        {isAdvisorPresentation(message.advisor) && <>
+          {message.workResult && message.advisor.title && <h3>{message.advisor.title}</h3>}
+          <AdvisorRows presentation={message.advisor} />
+          {message.workResult && <AdvisorRationale rationale={message.advisor.rationale} />}
+        </>}
+        {message.workProposal.kind === "survey" && message.workProposal.draft &&
+          (message.workResult?.operation === "create" || !message.workResult && message.workProposal.draft.version === 1) &&
+          <section aria-label="문항 구성 이유" className="workspace-plan-rationale">
+            <strong>문항 구성 이유</strong>
+            <dl className="workspace-plan-rows">{surveyDraftRationale(message.workProposal.draft).map(({ label, detail }) =>
+              <div key={label}><dt>{label}</dt><dd>{detail}</dd></div>)}</dl>
+          </section>}
         {actions.renderWorkProposal(message)}
       </div> : <MessageBody message={message} review={review} saveNearbyPlace={actions.onSaveNearbyPlace} busy={busy} />}
       {assistant && message.actions?.includes(eventPublicVenueUsedAction) && <p className="workspace-reply-elapsed workspace-reply-completed">행사방 대표 장소 참고</p>}
+      {assistant && actions.renderPreparationEvidence?.(message)}
       {retreatVenueScope && assistant && message.actions?.includes(venueHistoryReplyAction) &&
         <RetreatVenueHistory scope={retreatVenueScope} question={previous?.sender === "user" ? previous.text : ""} />}
     </div>
   </article>;
+}
+
+function AdvisorRows({ presentation }: { presentation: AdvisorPresentation }) {
+  if (!presentation.rows.length) return null;
+  return presentation.kind === "list" ? <ol className="workspace-plan-rows workspace-plan-list">
+    {presentation.rows.map(({ label, detail }) => <li key={label}><strong>{label}</strong><p>{detail}</p></li>)}
+  </ol> : <dl className="workspace-plan-rows">
+    {presentation.rows.map(({ label, detail }, index) => <div key={index}><dt>{label}</dt><dd>{detail}</dd></div>)}
+  </dl>;
+}
+
+function AdvisorRationale({ rationale }: { rationale: string }) {
+  return rationale ? <details className="workspace-plan-rationale">
+    <summary><ChevronDown size={14} aria-hidden="true" />추천 근거</summary>
+    <p>{rationale}</p>
+  </details> : null;
 }
 
 function MessageActions({ message, actions, busy, onReference }: { message: ChatMessage; actions: TurnActions; busy: boolean; onReference: (kind: ChatMessageReference["kind"], message: ChatMessage) => void }) {
@@ -123,9 +162,15 @@ function MessageActions({ message, actions, busy, onReference }: { message: Chat
     return () => document.removeEventListener("pointerdown", close);
   }, [open]);
   const actOn = (action: () => void) => { setOpen(false); action(); };
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(chatCopyText(message)); setCopied("복사됨"); }
+    catch { setCopied("복사 실패"); }
+  };
   return <div className="workspace-message-menu" ref={root} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }} onKeyDown={event => {
     if (event.key === "Escape" && open) { event.stopPropagation(); setOpen(false); trigger.current?.focus(); }
   }}>
+    <button type="button" className="workspace-icon-button" aria-label="복사" title="복사" onClick={() => actOn(() => void copy())}><Copy size={15} aria-hidden="true" /></button>
+    <button type="button" className="workspace-icon-button" aria-label="답장" title="답장" disabled={busy} onClick={() => actOn(() => onReference("reply", message))}><Reply size={15} aria-hidden="true" /></button>
     <button type="button" ref={trigger} className="workspace-icon-button" aria-label="메시지 작업" title="메시지 작업" aria-expanded={open} aria-controls={open ? id : undefined} onClick={event => {
       const button = event.currentTarget.getBoundingClientRect();
       const list = event.currentTarget.closest(".workspace-messages")?.getBoundingClientRect();
@@ -133,13 +178,8 @@ function MessageActions({ message, actions, busy, onReference }: { message: Chat
       setCopied(""); setOpen(value => !value);
     }}><Ellipsis size={16} aria-hidden="true" /></button>
     {open && <div id={id} className="workspace-message-options" data-above={above} role="group" aria-label="메시지 작업 선택">
-      <button type="button" onClick={() => actOn(() => {
-        trigger.current?.focus();
-        const plan = message.advisor;
-        const text = plan?.kind === "plan" ? [plan.title, message.text, ...plan.rows.map(row => `${row.label}: ${row.detail}`), plan.rationale].filter(Boolean).join("\n") : message.text;
-        void (async () => { try { await navigator.clipboard.writeText(text); setCopied("복사됨"); } catch { setCopied("복사 실패"); } })();
-      })}><Copy size={15} aria-hidden="true" />복사</button>
-      <button type="button" disabled={busy} onClick={() => actOn(() => onReference("reply", message))}><Reply size={15} aria-hidden="true" />답장</button>
+      <button type="button" onClick={() => actOn(() => { trigger.current?.focus(); void copy(); })}><Copy size={15} aria-hidden="true" />메시지 복사</button>
+      <button type="button" disabled={busy} onClick={() => actOn(() => onReference("reply", message))}><Reply size={15} aria-hidden="true" />이 메시지에 답장</button>
       {own && <button type="button" disabled={busy} onClick={() => actOn(() => onReference("edit", message))}><Pencil size={15} aria-hidden="true" />수정</button>}
       {own && onAddCalendarEvent && canAddCalendarEvent?.(message) && <button type="button" disabled={busy} onClick={() => actOn(() => onAddCalendarEvent(message))}><CalendarPlus size={15} aria-hidden="true" />일정으로 추가</button>}
       {own && onAddChecklist && <button type="button" disabled={busy} onClick={() => actOn(() => onAddChecklist(message))}><ListPlus size={15} aria-hidden="true" />준비 항목으로 추가</button>}
@@ -160,13 +200,14 @@ function ReplyActivity({ startedAt }: { startedAt: number }) {
     <span aria-hidden="true">·</span><span className="workspace-reply-elapsed" aria-hidden="true">{seconds}초</span></span>;
 }
 
-function Composer({ conversation, reference, onClearReference, onEditReference, onDraftChange, onSendMessage, replyStartedAt, onRetryReply, externalAIApproved, privacyNotice, onOpenDocuments, onImportRoster, server }: ComposerProps & { server: boolean; reference: DraftReference | null; onClearReference: () => void; onEditReference: (text: string) => void }) {
+function Composer({ conversation, reference, onClearReference, onEditReference, onDraftChange, onSendMessage, replyStartedAt, onRetryReply, externalAIApproved, privacyNotice, onOpenDocuments, onImportRoster, focusRequest, server }: ComposerProps & { server: boolean; reference: DraftReference | null; onClearReference: () => void; onEditReference: (text: string) => void }) {
   const input = useRef<HTMLTextAreaElement>(null);
   const busy = replyStartedAt != null;
   const editing = reference?.kind === "edit";
   const draft = editing ? reference.text : conversation?.draft ?? "";
   const referenceId = reference?.source.id;
   useEffect(() => { if (referenceId) input.current?.focus(); }, [referenceId, reference?.kind]);
+  useEffect(() => { if (focusRequest) input.current?.focus(); }, [focusRequest]);
   const send = () => {
     const value = draft.trim();
     if (!value || busy) return;
@@ -175,12 +216,11 @@ function Composer({ conversation, reference, onClearReference, onEditReference, 
   };
   return <footer className="workspace-composer-area">
         {privacyNotice}
+        <form className="workspace-composer" onSubmit={(event) => { event.preventDefault(); send(); }}>
         {reference && <div className="workspace-composer-reference">
-          <div className="workspace-message-quote"><strong>{editing ? "내 메시지 수정" : reference.source.sender === "assistant" ? "행사비서에게 답장" : "내 메시지에 답장"}</strong><span>{reference.source.text}</span></div>
+          <div className="workspace-message-quote"><strong>{editing ? "내 메시지 수정" : reference.source.sender === "assistant" ? "행사비서에게 답장" : "내 메시지에 답장"}</strong><span>{messagePreview(reference.source)}</span></div>
           <button type="button" className="workspace-icon-button" aria-label={editing ? "수정 취소" : "답장 취소"} onClick={() => { onClearReference(); input.current?.focus(); }}><X size={16} aria-hidden="true" /></button>
         </div>}
-        {reference?.kind === "reply" && server && externalAIApproved && <p className="workspace-composer-caption">{replyPrivacyNotice}</p>}
-        <form className="workspace-composer" onSubmit={(event) => { event.preventDefault(); send(); }}>
           <div className="workspace-composer-tools"><button type="button" className="workspace-icon-button" aria-label="자료 열기" title="자료 열기" onClick={onOpenDocuments}><Paperclip size={18} aria-hidden="true" /></button>
             {onImportRoster && !reference && conversation?.draft.trim() && !busy && <button type="button" className="workspace-icon-button" aria-label="전송 없이 참가자 가져오기" title="전송 없이 참가자 가져오기" onClick={() => onImportRoster({ id: `draft:${conversation.draft}`, text: conversation.draft, fromDraft: true })}><UsersRound size={17} aria-hidden="true" /></button>}
           </div>
@@ -189,6 +229,7 @@ function Composer({ conversation, reference, onClearReference, onEditReference, 
           }} />
           <button type="submit" className="workspace-send" aria-label={editing ? "수정하고 다시 보내기" : "전송"} title={editing ? "수정하고 다시 보내기" : "전송"} disabled={busy || !draft.trim()}><Send size={17} aria-hidden="true" /></button>
         </form>
+        {reference?.kind === "reply" && server && externalAIApproved && <p className="workspace-composer-caption workspace-quote-privacy">{replyPrivacyNotice}</p>}
         <div className="workspace-composer-caption">{!busy && (!server || externalAIApproved !== undefined) && <span role="status">{server && <LockKeyhole size={12} aria-hidden="true" />}{!server ? "화면 체험용 · 샘플 응답" : externalAIApproved ? "외부 AI 허용됨" : "외부 AI 꺼짐"}</span>}
           {!busy && onRetryReply && <div><button type="button" className="workspace-start-button gap-2" onClick={onRetryReply}><RefreshCw size={14} aria-hidden="true" />답변 다시 요청</button></div>}
         </div>
@@ -245,7 +286,7 @@ function MessageBody({ message, review, saveNearbyPlace, busy }: { message: Chat
     </section>;
   }
   const plan = message.advisor;
-  if (message.sender !== "assistant" || !isAdvisorPresentation(plan) || plan.kind !== "plan") {
+  if (message.sender !== "assistant" || !isAdvisorPresentation(plan) || plan.kind === "chat") {
     const route = message.sender === "assistant" ? message.venueRoute : undefined;
     const href = route ? venueDirectionsUrl(route) : null;
     return <><p className="workspace-message-text workspace-message-bubble">{message.text}</p>
@@ -255,14 +296,9 @@ function MessageBody({ message, review, saveNearbyPlace, busy }: { message: Chat
       </div>}{review}</>;
   }
   return <div className="workspace-plan">
-    <div className="workspace-plan-heading"><span className="workspace-plan-icon"><CalendarDays size={18} aria-hidden="true" /></span><h3>{plan.title}</h3><span className="workspace-plan-state">검토용</span></div>
+    <div className="workspace-plan-heading"><span className="workspace-plan-icon"><CalendarDays size={18} aria-hidden="true" /></span><h3>{plan.title}</h3>{plan.kind === "plan" && <span className="workspace-plan-state">검토용</span>}</div>
     <p className="workspace-message-text">{message.text}</p>
-    {plan.rows.length > 0 && <dl className="workspace-plan-rows">{plan.rows.map((row, index) => <div key={index}>
-      <dt>{row.label}</dt><dd>{row.detail}</dd>
-    </div>)}</dl>}
-    {(plan.rationale || review) && <div className="workspace-plan-footer">{plan.rationale && <details className="workspace-plan-rationale">
-      <summary><ChevronDown size={14} aria-hidden="true" />추천 근거</summary>
-      <p>{plan.rationale}</p>
-    </details>}{review}</div>}
+    <AdvisorRows presentation={plan} />
+    {(plan.rationale || review) && <div className="workspace-plan-footer"><AdvisorRationale rationale={plan.rationale} />{review}</div>}
   </div>;
 }
