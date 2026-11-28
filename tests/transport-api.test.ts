@@ -21,6 +21,16 @@ describe("local transport endpoint boundary", () => {
     const wrongOrigin = await POST(new Request("http://localhost:3001/api/transport", { method: "POST", headers: { host: "127.0.0.1:3001", origin: "http://localhost:3001", "content-type": "application/json" }, body: "{}" }));
     expect(wrongOrigin.status).toBe(403);
   });
+  it("uses the configured HTTPS origin, including equivalent default ports", async () => {
+    vi.stubEnv("CHURCH_ALLOWED_ORIGINS", "https://events.example.test");
+    try {
+      const send = (host: string, origin: string) => POST(new Request("http://localhost:3000/api/transport", {
+        method: "POST", headers: { host, origin, "content-type": "application/json" }, body: "{}",
+      }));
+      expect((await send("events.example.test:443", "https://events.example.test")).status).toBe(400);
+      expect((await send("events.example.test", "http://events.example.test")).status).toBe(403);
+    } finally { vi.unstubAllEnvs(); }
+  });
   it("bounds request bytes before parsing", async () => {
     const response = await POST(new Request("http://localhost/api/transport", { method: "POST", headers: { "content-type": "application/json" }, body: " ".repeat(400001) }));
     expect(response.status).toBe(413);

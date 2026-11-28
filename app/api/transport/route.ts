@@ -4,7 +4,7 @@ import path from "node:path";
 import { validateTransportInput } from "@/lib/transport";
 import { requireUser, requirePermission } from "@/lib/server/auth";
 import { getDatabase } from "@/lib/server/database";
-import { ApiError, errorResponse } from "@/lib/server/http";
+import { ApiError, assertSameOrigin, errorResponse } from "@/lib/server/http";
 import { requireOwnedConversation } from "@/lib/server/conversation-scope";
 
 export const runtime = "nodejs";
@@ -38,12 +38,8 @@ async function readBody(request: Request): Promise<string> {
 }
 
 export async function POST(request: Request) {
-  if (request.headers.get("sec-fetch-site") === "cross-site") return Response.json({ error: "다른 사이트의 계산 요청은 허용하지 않습니다." }, { status: 403 });
-  const origin = request.headers.get("origin");
-  if (origin) {
-    try { if (new URL(origin).host !== (request.headers.get("host") ?? new URL(request.url).host)) return Response.json({ error: "요청 출처를 확인해 주세요." }, { status: 403 }); }
-    catch { return Response.json({ error: "요청 출처가 올바르지 않습니다." }, { status: 403 }); }
-  }
+  try { assertSameOrigin(request); }
+  catch (error) { return errorResponse(error); }
   if (!request.headers.get("content-type")?.startsWith("application/json")) return Response.json({ error: "JSON 입력이 필요합니다." }, { status: 415 });
   if (running) return Response.json({ error: "다른 계산이 진행 중입니다. 잠시 후 다시 시도해 주세요." }, { status: 429 });
   running = true;
